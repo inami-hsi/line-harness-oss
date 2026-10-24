@@ -19,6 +19,7 @@ import { resolveCorsOrigin } from '../middleware/admin-auth-config.js';
 import { canTransition, nextStatus, type BookingAction } from '../services/booking-state.js';
 import { getAvailability } from '../services/availability.js';
 import {
+  getStaffCalendarConnection,
   removeBookingFromGoogle,
   syncConfirmedBookingToGoogle,
   verifyStaffCalendarConnection,
@@ -1351,7 +1352,7 @@ booking.get('/api/booking/admin/staff/:id/google-calendar', async (c) => {
   }
   const connection = await c.env.DB
     .prepare(
-      `SELECT id, calendar_id, auth_type, is_active, last_verified_at, last_error
+      `SELECT id, calendar_id, busy_calendar_ids_json, auth_type, is_active, last_verified_at, last_error
          FROM google_calendar_connections
         WHERE line_account_id = ? AND staff_id = ? AND is_active = 1
         LIMIT 1`,
@@ -1359,7 +1360,18 @@ booking.get('/api/booking/admin/staff/:id/google-calendar', async (c) => {
     .bind(accountId, staffId)
     .first();
   return c.json({
-    connection,
+    connection: connection ? {
+      ...connection,
+      busy_calendar_ids: (() => {
+        try {
+          const value = JSON.parse(String((connection as { busy_calendar_ids_json?: string }).busy_calendar_ids_json ?? '[]'));
+          return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+        } catch {
+          return [];
+        }
+      })(),
+      busy_calendar_ids_json: undefined,
+    } : null,
     service_account: {
       configured: Boolean(
         c.env.GOOGLE_SERVICE_ACCOUNT_EMAIL && c.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY,
@@ -1380,7 +1392,36 @@ booking.put('/api/booking/admin/staff/:id/google-calendar', async (c) => {
   if (!(await assertStaffInAccount(c.env.DB, staffId, accountId))) {
     return c.json({ error: 'staff_not_found_in_account' }, 404);
   }
-  const body = await c.req.json<{ calendar_id?: string }>();
+  const body = await c.req.json<{ calendar_id?: string; busy_calendar_ids?: unknown }>();
+  if (body.busy_calendar_ids !== undefined) {
+    if (!Array.isArray(body.busy_calendar_ids) || body.busy_calendar_ids.length > 10) {
+      return c.json({ error: 'invalid_busy_calendar_ids' }, 422);
+    }
+    const calendarIds = [...new Set(body.busy_calendar_ids.map((id) => typeof id === 'string' ? id.trim() : ''))];
+    if (calendarIds.some((id) => !id || id.length > 1024 || /[\r\n]/.test(id))) {
+      return c.json({ error: 'invalid_busy_calendar_ids' }, 422);
+    }
+    const connection = await getStaffCalendarConnection(c.env.DB, accountId, staffId);
+    if (!connection) return c.json({ error: 'google_calendar_not_connected' }, 409);
+    const extraIds = calendarIds.filter((id) => id !== connection.calendar_id);
+    try {
+      await Promise.all(extraIds.map((calendarId) => verifyStaffCalendarConnection({
+        ...connection,
+        calendar_id: calendarId,
+        busy_calendar_ids_json: '[]',
+      }, googleCredentials(c.env))));
+    } catch (error) {
+      console.error('Additional Google Calendar verification failed:', error);
+      return c.json({ error: 'calendar_not_accessible' }, 422);
+    }
+    const now = new Date().toISOString();
+    await c.env.DB.prepare(
+      `UPDATE google_calendar_connections
+          SET busy_calendar_ids_json = ?, last_verified_at = ?, last_error = NULL, updated_at = ?
+        WHERE id = ? AND line_account_id = ? AND staff_id = ? AND is_active = 1`,
+    ).bind(JSON.stringify(extraIds), now, now, connection.id, accountId, staffId).run();
+    return c.json({ ok: true, busy_calendar_ids: extraIds, last_verified_at: now });
+  }
   const calendarId = body.calendar_id?.trim();
   if (!calendarId || calendarId.length > 1024 || /[\r\n]/.test(calendarId)) {
     return c.json({ error: 'invalid_calendar_id' }, 422);
@@ -1397,6 +1438,7 @@ booking.put('/api/booking/admin/staff/:id/google-calendar', async (c) => {
     await verifyStaffCalendarConnection({
       id: connectionId,
       calendar_id: calendarId,
+      busy_calendar_ids_json: '[]',
       auth_type: 'service_account',
       access_token: null,
       refresh_token: null,

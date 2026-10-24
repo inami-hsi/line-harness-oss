@@ -1,0 +1,42 @@
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { getStaffGoogleBusy } from './booking-calendar-sync.js';
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('getStaffGoogleBusy', () => {
+  test('主カレンダーと追加カレンダーの予定をまとめて返す', async () => {
+    const connection = {
+      id: 'connection-1',
+      calendar_id: 'primary',
+      busy_calendar_ids_json: JSON.stringify(['secondary@example.com', 'primary']),
+      auth_type: 'access_token',
+      access_token: 'token',
+      refresh_token: null,
+    };
+    const db = {
+      prepare: () => ({ bind() { return this; }, first: async () => connection }),
+    } as unknown as D1Database;
+    const requestedCalendars: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/freeBusy')) {
+        const id = (JSON.parse(String(init?.body)) as { items: Array<{ id: string }> }).items[0].id;
+        requestedCalendars.push(id);
+        const hour = id === 'primary' ? '01' : '03';
+        return new Response(JSON.stringify({
+          calendars: { [id]: { busy: [{ start: `2026-10-24T${hour}:00:00Z`, end: `2026-10-24T${hour}:30:00Z` }] } },
+        }));
+      }
+      return new Response(JSON.stringify({ items: [] }));
+    }));
+
+    const busy = await getStaffGoogleBusy(db, {}, {
+      lineAccountId: 'account-1',
+      staffId: 'staff-1',
+      timeMin: '2026-10-24T00:00:00Z',
+      timeMax: '2026-10-25T00:00:00Z',
+    });
+
+    expect(requestedCalendars.sort()).toEqual(['primary', 'secondary@example.com']);
+    expect(busy).toHaveLength(2);
+  });
+});

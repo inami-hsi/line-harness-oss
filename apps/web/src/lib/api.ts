@@ -1778,6 +1778,7 @@ export interface BookingAvailabilityRule {
 export interface BookingGoogleCalendarConnection {
   id: string;
   calendar_id: string;
+  busy_calendar_ids: string[];
   auth_type: string;
   is_active: number;
   last_verified_at: string | null;
@@ -1902,6 +1903,11 @@ export const bookingApi = {
     fetchApi<{ ok: true; calendar_id: string; last_verified_at: string }>(
       withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
       { method: 'PUT', body: JSON.stringify({ calendar_id: calendarId }) },
+    ),
+  putGoogleBusyCalendars: (accountId: string, staffId: string, busyCalendarIds: string[]) =>
+    fetchApi<{ ok: true; busy_calendar_ids: string[]; last_verified_at: string }>(
+      withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
+      { method: 'PUT', body: JSON.stringify({ busy_calendar_ids: busyCalendarIds }) },
     ),
   deleteGoogleCalendar: (accountId: string, staffId: string) =>
     fetchApi<{ ok: true }>(

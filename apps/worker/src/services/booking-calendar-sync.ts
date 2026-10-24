@@ -9,6 +9,7 @@ import {
 export interface StaffCalendarConnection {
   id: string;
   calendar_id: string;
+  busy_calendar_ids_json?: string;
   auth_type: string;
   access_token: string | null;
   refresh_token: string | null;
@@ -21,7 +22,7 @@ export async function getStaffCalendarConnection(
 ): Promise<StaffCalendarConnection | null> {
   return db
     .prepare(
-      `SELECT id, calendar_id, auth_type, access_token, refresh_token
+      `SELECT id, calendar_id, busy_calendar_ids_json, auth_type, access_token, refresh_token
          FROM google_calendar_connections
         WHERE line_account_id = ? AND staff_id = ? AND is_active = 1
         LIMIT 1`,
@@ -30,10 +31,23 @@ export async function getStaffCalendarConnection(
     .first<StaffCalendarConnection>();
 }
 
-async function clientForConnection(
+function busyCalendarIds(connection: StaffCalendarConnection): string[] {
+  let extra: unknown = [];
+  try {
+    extra = JSON.parse(connection.busy_calendar_ids_json || '[]');
+  } catch {
+    extra = [];
+  }
+  return [...new Set([
+    connection.calendar_id,
+    ...(Array.isArray(extra) ? extra.filter((id): id is string => typeof id === 'string') : []),
+  ].map((id) => id.trim()).filter(Boolean))];
+}
+
+async function accessTokenForConnection(
   connection: StaffCalendarConnection,
   credentials: GoogleCalendarCredentials,
-): Promise<GoogleCalendarClient> {
+): Promise<string> {
   let accessToken: string | null | undefined;
   if (connection.auth_type === 'service_account') {
     accessToken = await getGoogleServiceAccountToken(credentials);
@@ -57,6 +71,14 @@ async function clientForConnection(
     accessToken = connection.access_token;
   }
   if (!accessToken) throw new Error('google_calendar_access_token_missing');
+  return accessToken;
+}
+
+async function clientForConnection(
+  connection: StaffCalendarConnection,
+  credentials: GoogleCalendarCredentials,
+): Promise<GoogleCalendarClient> {
+  const accessToken = await accessTokenForConnection(connection, credentials);
   return new GoogleCalendarClient({ calendarId: connection.calendar_id, accessToken });
 }
 
@@ -67,8 +89,11 @@ export async function getStaffGoogleBusy(
 ): Promise<BusyInterval[] | null> {
   const connection = await getStaffCalendarConnection(db, input.lineAccountId, input.staffId);
   if (!connection) return null;
-  const client = await clientForConnection(connection, credentials);
-  return client.getFreeBusy(input.timeMin, input.timeMax);
+  const accessToken = await accessTokenForConnection(connection, credentials);
+  const results = await Promise.all(busyCalendarIds(connection).map((calendarId) =>
+    new GoogleCalendarClient({ calendarId, accessToken }).getFreeBusy(input.timeMin, input.timeMax),
+  ));
+  return results.flat();
 }
 
 export async function verifyStaffCalendarConnection(
@@ -127,6 +152,7 @@ export async function syncConfirmedBookingToGoogle(
   const connection: StaffCalendarConnection = {
     id: row.connection_id,
     calendar_id: row.calendar_id,
+    busy_calendar_ids_json: '[]',
     auth_type: row.auth_type,
     access_token: row.access_token,
     refresh_token: row.refresh_token,
@@ -191,6 +217,7 @@ export async function removeBookingFromGoogle(
   const client = await clientForConnection({
     id: row.id,
     calendar_id: row.external_calendar_id,
+    busy_calendar_ids_json: '[]',
     auth_type: row.auth_type,
     access_token: row.access_token,
     refresh_token: row.refresh_token,
