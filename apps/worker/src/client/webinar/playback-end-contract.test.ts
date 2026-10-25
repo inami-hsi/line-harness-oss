@@ -11,4 +11,10 @@ describe('webinar playback end contract', () => {
     expect(source.match(/if \(!state\?\.live \|\| !joined \|\| ended\) return;/g)).toHaveLength(2);
     expect(source).toMatch(/finishPlayback\(\);\s+clearInterval\(timer\);/);
   });
+
+  it('keeps the final CTA available on the ended screen', () => {
+    expect(source).toContain('const endCta = state.ctas[state.ctas.length - 1] ?? null;');
+    expect(source).toContain('onClick={() => openCta(endCta)}');
+    expect(source).toContain('{endCta.buttonLabel}');
+  });
 });
