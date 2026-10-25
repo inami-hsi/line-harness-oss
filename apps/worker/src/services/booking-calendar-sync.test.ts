@@ -17,10 +17,17 @@ describe('getStaffGoogleBusy', () => {
       prepare: () => ({ bind() { return this; }, first: async () => connection }),
     } as unknown as D1Database;
     const requestedCalendars: string[] = [];
+    const requestedRanges: Array<{ timeMin: string; timeMax: string }> = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).endsWith('/freeBusy')) {
-        const id = (JSON.parse(String(init?.body)) as { items: Array<{ id: string }> }).items[0].id;
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ id: string }>;
+          timeMin: string;
+          timeMax: string;
+        };
+        const id = body.items[0].id;
         requestedCalendars.push(id);
+        requestedRanges.push({ timeMin: body.timeMin, timeMax: body.timeMax });
         const hour = id === 'primary' ? '01' : '03';
         return new Response(JSON.stringify({
           calendars: { [id]: { busy: [{ start: `2026-10-24T${hour}:00:00Z`, end: `2026-10-24T${hour}:30:00Z` }] } },
@@ -37,6 +44,13 @@ describe('getStaffGoogleBusy', () => {
     });
 
     expect(requestedCalendars.sort()).toEqual(['primary', 'secondary@example.com']);
-    expect(busy).toHaveLength(2);
+    expect(requestedRanges).toEqual([
+      { timeMin: '2026-10-23T23:30:00.000Z', timeMax: '2026-10-25T00:30:00.000Z' },
+      { timeMin: '2026-10-23T23:30:00.000Z', timeMax: '2026-10-25T00:30:00.000Z' },
+    ]);
+    expect(busy).toEqual([
+      { start: '2026-10-24T00:30:00.000Z', end: '2026-10-24T02:00:00.000Z' },
+      { start: '2026-10-24T02:30:00.000Z', end: '2026-10-24T04:00:00.000Z' },
+    ]);
   });
 });

@@ -6,6 +6,8 @@ import {
   type GoogleCalendarCredentials,
 } from './google-oauth.js';
 
+const GOOGLE_BUSY_BUFFER_MS = 30 * 60_000;
+
 export interface StaffCalendarConnection {
   id: string;
   calendar_id: string;
@@ -90,10 +92,15 @@ export async function getStaffGoogleBusy(
   const connection = await getStaffCalendarConnection(db, input.lineAccountId, input.staffId);
   if (!connection) return null;
   const accessToken = await accessTokenForConnection(connection, credentials);
+  const timeMin = new Date(new Date(input.timeMin).getTime() - GOOGLE_BUSY_BUFFER_MS).toISOString();
+  const timeMax = new Date(new Date(input.timeMax).getTime() + GOOGLE_BUSY_BUFFER_MS).toISOString();
   const results = await Promise.all(busyCalendarIds(connection).map((calendarId) =>
-    new GoogleCalendarClient({ calendarId, accessToken }).getFreeBusy(input.timeMin, input.timeMax),
+    new GoogleCalendarClient({ calendarId, accessToken }).getFreeBusy(timeMin, timeMax),
   ));
-  return results.flat();
+  return results.flat().map((interval) => ({
+    start: new Date(new Date(interval.start).getTime() - GOOGLE_BUSY_BUFFER_MS).toISOString(),
+    end: new Date(new Date(interval.end).getTime() + GOOGLE_BUSY_BUFFER_MS).toISOString(),
+  }));
 }
 
 export async function verifyStaffCalendarConnection(

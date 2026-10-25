@@ -343,7 +343,7 @@ describe('getAvailability', () => {
         lineAccountId: 'A1', menuId: 'M1', from: '2026-05-09', to: '2026-05-09',
         now: new Date('2026-05-08T00:00:00Z'), minLeadTimeMinutes: 0,
       });
-      expect(result.by_staff[0].slots.map((slot) => slot.start)).toEqual(['10:00', '12:00']);
+      expect(result.by_staff[0].slots.map((slot) => slot.start)).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
     }
