@@ -136,7 +136,7 @@ interface StubData {
   staff?: Array<{ id: string; display_name: string; is_designation_optional: number }>;
   shifts?: Array<{ staff_id: string; work_date: string; start_time: string; end_time: string }>;
   rules?: Array<{ staff_id: string; weekday: number; start_time: string; end_time: string }>;
-  bookings?: Array<{ staff_id: string; starts_at: string; block_ends_at: string }>;
+  bookings?: Array<{ staff_id: string; starts_at: string; ends_at: string; block_ends_at: string }>;
   calendarConnection?: {
     id: string;
     calendar_id: string;
@@ -241,7 +241,7 @@ describe('getAvailability', () => {
       staff: [{ id: 'S1', display_name: '山田', is_designation_optional: 0 }],
       shifts: [{ staff_id: 'S1', work_date: '2026-05-09', start_time: '10:00', end_time: '13:00' }],
       // 11:00-12:00 JST = 02:00-03:00 UTC
-      bookings: [{ staff_id: 'S1', starts_at: '2026-05-09T02:00:00Z', block_ends_at: '2026-05-09T03:00:00Z' }],
+      bookings: [{ staff_id: 'S1', starts_at: '2026-05-09T02:00:00Z', ends_at: '2026-05-09T03:00:00Z', block_ends_at: '2026-05-09T03:00:00Z' }],
     });
     const result = await getAvailability(db, {
       lineAccountId: 'A1',
@@ -251,8 +251,8 @@ describe('getAvailability', () => {
       now: new Date('2026-05-08T00:00:00Z'),
       minLeadTimeMinutes: 60,
     });
-    // 11:00-12:00 が busy なので 10:00 / 12:00 だけが残るはず
-    expect(result.by_staff[0].slots.map((s) => s.start)).toEqual(['10:00', '12:00']);
+    // 11:00-12:00 の予約前後30分を確保すると、残りは60分未満になる。
+    expect(result.by_staff[0].slots).toEqual([]);
   });
 
   test('シフト無い日はスロット出ない', async () => {
@@ -287,7 +287,7 @@ describe('getAvailability', () => {
       // 2026-05-09 is Saturday
       rules: [{ staff_id: 'S1', weekday: 6, start_time: '10:00', end_time: '11:00' }],
       // 10:00-11:00 JST fully booked = 01:00-02:00 UTC
-      bookings: [{ staff_id: 'S1', starts_at: '2026-05-09T01:00:00Z', block_ends_at: '2026-05-09T02:00:00Z' }],
+      bookings: [{ staff_id: 'S1', starts_at: '2026-05-09T01:00:00Z', ends_at: '2026-05-09T02:00:00Z', block_ends_at: '2026-05-09T02:00:00Z' }],
     });
     const result = await getAvailability(db, {
       lineAccountId: 'A1', menuId: 'M1', from: '2026-05-09', to: '2026-05-09',
