@@ -231,3 +231,46 @@ export async function removeBookingFromGoogle(
   }, credentials);
   await client.deleteEvent(row.external_event_id);
 }
+
+export async function updateBookingTimeInGoogle(
+  db: D1Database,
+  credentials: GoogleCalendarCredentials,
+  bookingId: string,
+  start: string,
+  end: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT b.external_event_id, b.external_calendar_id,
+              gc.id, gc.auth_type, gc.access_token, gc.refresh_token
+         FROM bookings b
+         LEFT JOIN google_calendar_connections gc
+           ON gc.calendar_id = b.external_calendar_id
+          AND gc.staff_id = b.staff_id
+          AND gc.is_active = 1
+        WHERE b.id = ?`,
+    )
+    .bind(bookingId)
+    .first<{
+      external_event_id: string | null;
+      external_calendar_id: string | null;
+      id: string | null;
+      auth_type: string | null;
+      access_token: string | null;
+      refresh_token: string | null;
+    }>();
+  if (!row?.external_event_id) return false;
+  if (!row.external_calendar_id || !row.id || !row.auth_type) {
+    throw new Error('google_calendar_connection_missing');
+  }
+  const client = await clientForConnection({
+    id: row.id,
+    calendar_id: row.external_calendar_id,
+    busy_calendar_ids_json: '[]',
+    auth_type: row.auth_type,
+    access_token: row.access_token,
+    refresh_token: row.refresh_token,
+  }, credentials);
+  await client.updateEventTime(row.external_event_id, start, end);
+  return true;
+}

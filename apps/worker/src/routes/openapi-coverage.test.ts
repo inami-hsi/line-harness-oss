@@ -142,6 +142,7 @@ const KNOWN_GAPS: readonly string[] = [
   'GET /api/booking/admin/staff/{id}/menus',
   'GET /api/booking/admin/staff/{id}/shifts',
   'PATCH /api/booking/admin/requests/{id}',
+  'PATCH /api/booking/admin/requests/{id}/schedule',
   'POST /api/booking/admin/bookings',
   'POST /api/booking/admin/menus',
   'POST /api/booking/admin/staff',

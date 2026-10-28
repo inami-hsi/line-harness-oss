@@ -1928,6 +1928,11 @@ export const bookingApi = {
       withAccount(`/api/booking/admin/requests/${id}`, accountId),
       { method: 'PATCH', body: JSON.stringify({ action }) },
     ),
+  rescheduleRequest: (accountId: string, id: string, startsAt: string) =>
+    fetchApi<{ status: string; starts_at: string; ends_at: string }>(
+      withAccount(`/api/booking/admin/requests/${id}/schedule`, accountId),
+      { method: 'PATCH', body: JSON.stringify({ starts_at: startsAt }) },
+    ),
   pendingCount: (accountId: string) =>
     fetchApi<{ count: number }>(withAccount('/api/booking/admin/pending-count', accountId)),
 };

@@ -164,3 +164,24 @@ describe('GoogleCalendarClient.createEvent', () => {
     expect(JSON.parse(String(init?.body))).not.toHaveProperty('conferenceData');
   });
 });
+
+describe('GoogleCalendarClient.updateEventTime', () => {
+  test('既存イベントの開始・終了だけを更新する', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    const client = new GoogleCalendarClient({ calendarId: 'primary', accessToken: 'token' });
+
+    await client.updateEventTime(
+      'event-1',
+      '2026-10-28T02:00:00.000Z',
+      '2026-10-28T03:00:00.000Z',
+    );
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/calendars/primary/events/event-1');
+    expect(init?.method).toBe('PATCH');
+    expect(JSON.parse(String(init?.body))).toEqual({
+      start: { dateTime: '2026-10-28T02:00:00.000Z', timeZone: 'Asia/Tokyo' },
+      end: { dateTime: '2026-10-28T03:00:00.000Z', timeZone: 'Asia/Tokyo' },
+    });
+  });
+});

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { getStaffGoogleBusy } from './booking-calendar-sync.js';
+import { getStaffGoogleBusy, updateBookingTimeInGoogle } from './booking-calendar-sync.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -52,5 +52,38 @@ describe('getStaffGoogleBusy', () => {
       { start: '2026-10-24T00:30:00.000Z', end: '2026-10-24T02:00:00.000Z' },
       { start: '2026-10-24T02:30:00.000Z', end: '2026-10-24T04:00:00.000Z' },
     ]);
+  });
+});
+
+describe('updateBookingTimeInGoogle', () => {
+  test('予約に保存されたカレンダーとイベントを更新する', async () => {
+    const db = {
+      prepare: () => ({
+        bind() { return this; },
+        first: async () => ({
+          external_event_id: 'event-1',
+          external_calendar_id: 'primary',
+          id: 'connection-1',
+          auth_type: 'access_token',
+          access_token: 'token',
+          refresh_token: null,
+        }),
+      }),
+    } as unknown as D1Database;
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(updateBookingTimeInGoogle(
+      db,
+      {},
+      'booking-1',
+      '2026-10-28T02:00:00.000Z',
+      '2026-10-28T03:00:00.000Z',
+    )).resolves.toBe(true);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/calendars/primary/events/event-1'),
+      expect.objectContaining({ method: 'PATCH' }),
+    );
   });
 });

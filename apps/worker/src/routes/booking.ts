@@ -22,6 +22,7 @@ import {
   getStaffCalendarConnection,
   removeBookingFromGoogle,
   syncConfirmedBookingToGoogle,
+  updateBookingTimeInGoogle,
   verifyStaffCalendarConnection,
 } from '../services/booking-calendar-sync.js';
 import {
@@ -250,7 +251,7 @@ async function resolveFriendId(
 async function notifyForBooking(
   db: D1Database,
   bookingId: string,
-  kind: 'requested' | 'approved' | 'rejected',
+  kind: 'requested' | 'approved' | 'rejected' | 'rescheduled',
 ): Promise<void> {
   const row = await db
     .prepare(
@@ -1729,6 +1730,139 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   }
 
   return c.json({ status: next });
+});
+
+booking.patch('/api/booking/admin/requests/:id/schedule', async (c) => {
+  const accountId = await resolveAccountIdAdmin(c);
+  if (!accountId) return c.json({ error: 'missing_account_id' }, 400);
+  const id = c.req.param('id');
+  const body = await c.req.json<{ starts_at?: string }>();
+  const startsAt = new Date(body.starts_at ?? '');
+  if (Number.isNaN(startsAt.getTime())) return c.json({ error: 'invalid_starts_at' }, 422);
+  if (startsAt <= new Date()) return c.json({ error: 'past_datetime' }, 422);
+
+  const row = await c.env.DB
+    .prepare(
+      `SELECT b.id, b.status, b.staff_id, b.menu_id, b.starts_at, b.ends_at,
+              b.external_event_id,
+              COALESCE(sm.override_duration_minutes, m.duration_minutes) AS duration_minutes,
+              m.buffer_after_minutes
+         FROM bookings b
+         INNER JOIN menus m ON m.id = b.menu_id
+         LEFT JOIN staff_menus sm ON sm.menu_id = b.menu_id AND sm.staff_id = b.staff_id
+        WHERE b.id = ? AND b.line_account_id = ?`,
+    )
+    .bind(id, accountId)
+    .first<{
+      id: string;
+      status: BookingStatus;
+      staff_id: string;
+      menu_id: string;
+      starts_at: string;
+      ends_at: string;
+      external_event_id: string | null;
+      duration_minutes: number;
+      buffer_after_minutes: number;
+    }>();
+  if (!row) return c.json({ error: 'not_found' }, 404);
+  if (row.status !== 'requested' && row.status !== 'confirmed') {
+    return c.json({ error: 'invalid_status' }, 409);
+  }
+  if (row.status === 'confirmed' && !row.external_event_id) {
+    return c.json({ error: 'calendar_not_synced' }, 409);
+  }
+  if (startsAt.toISOString() === new Date(row.starts_at).toISOString()) {
+    return c.json({ status: row.status, starts_at: row.starts_at, ends_at: row.ends_at });
+  }
+
+  const endsAt = new Date(startsAt.getTime() + row.duration_minutes * 60_000);
+  const blockEndsAt = new Date(endsAt.getTime() + row.buffer_after_minutes * 60_000);
+  const jst = new Date(startsAt.getTime() + JST_OFFSET_MS).toISOString();
+  const date = jst.slice(0, 10);
+  const time = jst.slice(11, 16);
+  const availability = await getAvailability(c.env.DB, {
+    lineAccountId: accountId,
+    menuId: row.menu_id,
+    staffId: row.staff_id,
+    from: date,
+    to: date,
+    now: new Date(),
+    minLeadTimeMinutes: DEFAULT_ACCOUNT_SETTINGS.min_lead_time_minutes,
+    googleCredentials: googleCredentials(c.env),
+  });
+  if (!availability.by_staff[0]?.slots.some((slot) => slot.date === date && slot.start === time)) {
+    return c.json({ error: 'slot_not_available' }, 422);
+  }
+
+  let googleUpdated = false;
+  if (row.status === 'confirmed') {
+    try {
+      googleUpdated = await updateBookingTimeInGoogle(
+        c.env.DB,
+        googleCredentials(c.env),
+        id,
+        startsAt.toISOString(),
+        endsAt.toISOString(),
+      );
+      if (!googleUpdated) return c.json({ error: 'calendar_not_synced' }, 409);
+    } catch (error) {
+      console.error('Google Calendar reschedule failed:', error);
+      return c.json({ error: 'calendar_update_failed' }, 502);
+    }
+  }
+  const bufferMs = 30 * 60_000;
+  const update = await c.env.DB
+    .prepare(
+      `UPDATE bookings
+          SET starts_at = ?, ends_at = ?, block_ends_at = ?,
+              updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+        WHERE id = ? AND starts_at = ? AND status = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM bookings other
+             WHERE other.id <> ? AND other.staff_id = ?
+               AND other.status IN ('requested','confirmed')
+               AND other.starts_at < ? AND other.block_ends_at > ?
+          )`,
+    )
+    .bind(
+      startsAt.toISOString(),
+      endsAt.toISOString(),
+      blockEndsAt.toISOString(),
+      id,
+      row.starts_at,
+      row.status,
+      id,
+      row.staff_id,
+      new Date(blockEndsAt.getTime() + bufferMs).toISOString(),
+      new Date(startsAt.getTime() - bufferMs).toISOString(),
+    )
+    .run();
+  if ((update.meta?.changes ?? 0) === 0) {
+    if (googleUpdated) {
+      await updateBookingTimeInGoogle(
+        c.env.DB,
+        googleCredentials(c.env),
+        id,
+        row.starts_at,
+        row.ends_at,
+      ).catch((error) => console.error('Google Calendar reschedule rollback failed:', error));
+    }
+    return c.json({ error: 'slot_conflict' }, 409);
+  }
+
+  if (row.status === 'confirmed') {
+    await c.env.DB
+      .prepare(`UPDATE booking_reminders SET status = 'cancelled' WHERE booking_id = ? AND status = 'pending'`)
+      .bind(id)
+      .run();
+    await insertConfirmationReminders(c.env.DB, { bookingId: id, startsAt, now: new Date() });
+  }
+  c.executionCtx.waitUntil(
+    notifyForBooking(c.env.DB, id, 'rescheduled').catch((error) =>
+      console.error('booking notify (rescheduled) failed:', error),
+    ),
+  );
+  return c.json({ status: row.status, starts_at: startsAt.toISOString(), ends_at: endsAt.toISOString() });
 });
 
 // Pending count for sidebar badge.

@@ -216,6 +216,25 @@ export class GoogleCalendarClient {
     return this.parseCreatedEvent(await res.json(), requireMeet);
   }
 
+  async updateEventTime(eventId: string, start: string, end: string): Promise<void> {
+    const url = `${GCAL_BASE}/calendars/${encodeURIComponent(this.config.calendarId)}/events/${encodeURIComponent(eventId)}`;
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${this.config.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        start: { dateTime: start, timeZone: TIMEZONE },
+        end: { dateTime: end, timeZone: TIMEZONE },
+      }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Google Calendar updateEvent error ${res.status}: ${text}`);
+    }
+  }
+
   /**
    * Delete an event from Google Calendar.
    */
