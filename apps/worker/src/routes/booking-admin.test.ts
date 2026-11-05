@@ -322,3 +322,51 @@ describe('jstDayWindowUtc', () => {
     expect(jstDayWindowUtc('2026-11-09').startUtc).toBe('2026-11-08T15:00:00.000Z');
   });
 });
+
+describe('PATCH /api/booking/admin/requests/:id cancel', () => {
+  test('cancels retryable reminders and sends a LINE cancellation notice', async () => {
+    notifierMocks.sendBookingNotification.mockClear();
+    const db = scriptedDb([
+      ['SELECT id, status, starts_at FROM bookings', {
+        first: { id: 'b1', status: 'confirmed', starts_at: '2026-12-10T05:00:00.000Z' },
+      }],
+      ['UPDATE bookings SET status', { run: { meta: { changes: 1 } } }],
+      ['UPDATE booking_reminders SET status', { run: { meta: { changes: 2 } } }],
+      ['SELECT b.starts_at', {
+        first: {
+          starts_at: '2026-12-10T05:00:00.000Z',
+          menu_name: '個別相談',
+          staff_name: '担当者',
+          channel_access_token: 'token',
+          line_user_id: 'U123',
+        },
+      }],
+    ]);
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext;
+    const { app, env } = makeApp(db);
+
+    const res = await app.request(
+      '/api/booking/admin/requests/b1?account_id=acc1',
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      },
+      env,
+      ctx,
+    );
+    await Promise.all(pending);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'cancelled' });
+    expect(db.calls.find((call) => call.sql.includes('UPDATE booking_reminders'))?.sql)
+      .toContain("status IN ('pending','failed')");
+    expect(notifierMocks.sendBookingNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'cancelled', toLineUserId: 'U123' }),
+    );
+  });
+});

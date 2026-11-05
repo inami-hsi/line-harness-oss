@@ -30,6 +30,11 @@ describe('renderNotificationText', () => {
     expect(text).toContain('予約日時が変更されました');
     expect(text).toContain('2026-05-10 14:00');
   });
+  test('キャンセル', () => {
+    const text = renderNotificationText('cancelled', ctx);
+    expect(text).toContain('予約がキャンセルされました');
+    expect(text).toContain('2026-05-10 14:00');
+  });
   test('期限切れ', () => {
     expect(renderNotificationText('expired', ctx)).toContain('期限切れ');
   });

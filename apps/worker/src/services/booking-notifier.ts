@@ -4,6 +4,7 @@ export type NotificationKind =
   | 'requested'
   | 'approved'
   | 'rescheduled'
+  | 'cancelled'
   | 'rejected'
   | 'expired'
   | 'day_before'
@@ -28,6 +29,8 @@ export function renderNotificationText(
       return `予約が確定しました。${detail}\n\n変更・キャンセルはお店に直接ご連絡ください。`;
     case 'rescheduled':
       return `予約日時が変更されました。${detail}\n\n内容をご確認ください。`;
+    case 'cancelled':
+      return `予約がキャンセルされました。${detail}\n\n内容をご確認ください。`;
     case 'rejected':
       return `申し訳ありません、ご希望の枠でお取りできませんでした。\n別の日時で再度お試しください。`;
     case 'expired':
