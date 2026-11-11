@@ -1785,11 +1785,38 @@ export interface BookingGoogleCalendarConnection {
   last_error: string | null;
 }
 
+export type BookingNotificationTemplateKind =
+  | 'requested'
+  | 'approved'
+  | 'rescheduled'
+  | 'cancelled'
+  | 'day_before'
+  | 'hours_before';
+
+export type BookingNotificationTemplates = Record<BookingNotificationTemplateKind, string>;
+
+export interface BookingNotificationTemplateResponse {
+  templates: BookingNotificationTemplates;
+  customized: BookingNotificationTemplateKind[];
+}
+
 function withAccount(path: string, accountId: string): string {
   return `${path}${path.includes('?') ? '&' : '?'}account_id=${encodeURIComponent(accountId)}`;
 }
 
 export const bookingApi = {
+  getNotificationTemplates: (accountId: string) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+    ),
+  putNotificationTemplates: (
+    accountId: string,
+    templates: BookingNotificationTemplates,
+  ) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+      { method: 'PUT', body: JSON.stringify({ templates }) },
+    ),
   // Menus
   listMenus: (accountId: string) =>
     fetchApi<{ menus: BookingMenu[] }>(withAccount('/api/booking/admin/menus', accountId)),

@@ -13,7 +13,7 @@ import { calendarCredentialsFromEnv, calendarBrokerAvailable, calendarBrokerRequ
 // scheduled_at / decided_at / expires_at) are written from the Worker.
 
 import { Hono, type Context } from 'hono';
-import { getLineAccounts } from '@line-crm/db';
+import { getAccountSetting, getLineAccounts, setAccountSetting } from '@line-crm/db';
 import type { Env } from '../index.js';
 import { resolveCorsOrigin } from '../middleware/admin-auth-config.js';
 import { canTransition, nextStatus, type BookingAction } from '../services/booking-state.js';
@@ -29,7 +29,15 @@ import {
   findIdempotencyResponse,
   saveIdempotencyResponse,
 } from '../services/booking-idempotency.js';
-import { sendBookingNotification } from '../services/booking-notifier.js';
+import {
+  BOOKING_NOTIFICATION_TEMPLATE_KINDS,
+  BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY,
+  DEFAULT_BOOKING_NOTIFICATION_TEMPLATES,
+  findUnknownBookingTemplateVariables,
+  parseBookingNotificationTemplates,
+  sendBookingNotification,
+  type BookingNotificationTemplateKind,
+} from '../services/booking-notifier.js';
 import { insertConfirmationReminders } from '../services/booking-confirm.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import {
@@ -259,7 +267,11 @@ async function notifyForBooking(
               m.name AS menu_name,
               s.display_name AS staff_name,
               la.channel_access_token,
-              f.line_user_id
+              f.line_user_id,
+              f.display_name AS friend_name,
+              (SELECT value FROM account_settings a
+                WHERE a.line_account_id = b.line_account_id
+                  AND a.key = ?) AS notification_templates
          FROM bookings b
          INNER JOIN menus m ON m.id = b.menu_id
          INNER JOIN staff s ON s.id = b.staff_id
@@ -267,15 +279,18 @@ async function notifyForBooking(
          INNER JOIN friends f ON f.id = b.friend_id
         WHERE b.id = ?`,
     )
-    .bind(bookingId)
+    .bind(BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY, bookingId)
     .first<{
       starts_at: string;
       menu_name: string;
       staff_name: string;
       channel_access_token: string;
       line_user_id: string;
+      friend_name: string | null;
+      notification_templates: string | null;
     }>();
   if (!row) return;
+  const templates = parseBookingNotificationTemplates(row.notification_templates);
   await sendBookingNotification({
     channelAccessToken: row.channel_access_token,
     toLineUserId: row.line_user_id,
@@ -283,9 +298,13 @@ async function notifyForBooking(
     ctx: {
       menuName: row.menu_name,
       staffName: row.staff_name,
+      friendName: row.friend_name ?? undefined,
       startsAtJst: startsAtJst(row.starts_at),
       hoursBefore: 0,
     },
+    template: kind in DEFAULT_BOOKING_NOTIFICATION_TEMPLATES
+      ? templates[kind as BookingNotificationTemplateKind]
+      : undefined,
   });
 }
 
@@ -1627,6 +1646,70 @@ booking.post('/api/booking/admin/staff/:id/shifts/generate', async (c) => {
   if (stmts.length === 0) return c.json({ inserted: 0 });
   await c.env.DB.batch(stmts);
   return c.json({ inserted: stmts.length });
+});
+
+// ---- Notification templates ----
+
+booking.get('/api/booking/admin/notification-templates', async (c) => {
+  const accountId = await resolveAccountIdAdmin(c);
+  if (!accountId) return c.json({ error: 'missing_account_id' }, 400);
+  const custom = parseBookingNotificationTemplates(
+    await getAccountSetting(c.env.DB, accountId, BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY),
+  );
+  return c.json({
+    templates: { ...DEFAULT_BOOKING_NOTIFICATION_TEMPLATES, ...custom },
+    customized: Object.keys(custom),
+  });
+});
+
+booking.put('/api/booking/admin/notification-templates', async (c) => {
+  const accountId = await resolveAccountIdAdmin(c);
+  if (!accountId) return c.json({ error: 'missing_account_id' }, 400);
+  const body = await c.req.json<{ templates?: unknown }>().catch(() => ({ templates: null }));
+  if (!body.templates || typeof body.templates !== 'object' || Array.isArray(body.templates)) {
+    return c.json({ error: 'invalid_templates' }, 400);
+  }
+
+  const allowed = new Set<string>(BOOKING_NOTIFICATION_TEMPLATE_KINDS);
+  const input = body.templates as Record<string, unknown>;
+  if (Object.keys(input).some((key) => !allowed.has(key))) {
+    return c.json({ error: 'unknown_template_kind' }, 422);
+  }
+
+  const custom: Partial<Record<BookingNotificationTemplateKind, string>> = {};
+  for (const kind of BOOKING_NOTIFICATION_TEMPLATE_KINDS) {
+    const value = input[kind];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value.length > 2_000) {
+      return c.json({ error: 'invalid_template', kind }, 422);
+    }
+    const unknownVariables = findUnknownBookingTemplateVariables(value);
+    if (unknownVariables.length > 0) {
+      return c.json({ error: 'unknown_template_variable', kind, variables: unknownVariables }, 422);
+    }
+    if (value.trim() && value !== DEFAULT_BOOKING_NOTIFICATION_TEMPLATES[kind]) {
+      custom[kind] = value;
+    }
+  }
+
+  if (Object.keys(custom).length === 0) {
+    await c.env.DB
+      .prepare('DELETE FROM account_settings WHERE line_account_id = ? AND key = ?')
+      .bind(accountId, BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY)
+      .run();
+  } else {
+    await setAccountSetting(
+      c.env.DB,
+      accountId,
+      BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY,
+      JSON.stringify(custom),
+    );
+  }
+
+  return c.json({
+    templates: { ...DEFAULT_BOOKING_NOTIFICATION_TEMPLATES, ...custom },
+    customized: Object.keys(custom),
+  });
 });
 
 // ---- Bookings (requests) ----

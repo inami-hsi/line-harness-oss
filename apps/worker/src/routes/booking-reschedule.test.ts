@@ -19,7 +19,10 @@ const confirmationMocks = { insertConfirmationReminders: vi.fn() };
 vi.mock('../services/booking-confirm.js', () => confirmationMocks);
 
 const notifierMocks = { sendBookingNotification: vi.fn() };
-vi.mock('../services/booking-notifier.js', () => notifierMocks);
+vi.mock('../services/booking-notifier.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/booking-notifier.js')>(),
+  ...notifierMocks,
+}));
 
 const { default: booking } = await import('./booking.js');
 
