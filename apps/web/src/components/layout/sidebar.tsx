@@ -15,8 +15,12 @@ import { PollingStatus } from '@/components/shared/polling-status'
 import { UNANSWERED_REFRESH_EVENT } from '@/lib/events'
 import { getApiBase } from '@/lib/api-base'
 import { withBasePath } from '@/lib/base-path'
+import { useRunningVersion } from '@/hooks/use-running-version'
 
-const appVersion = process.env.APP_VERSION || '0.0.0'
+// ビルド時に焼いた既定値。`next.config.ts` が配布バンドル版（`BUNDLE_VERSION`）に
+// 揃えて埋める（`@/lib/app-version` 参照）。実際の表示は下の `useRunningVersion` が
+// 稼働中 Worker の `GET /admin/version` で上書きする。
+const buildAppVersion = process.env.APP_VERSION || '0.0.0'
 const appCommitSha = process.env.APP_COMMIT_SHA || 'local'
 const appBuildTime = process.env.APP_BUILD_TIME || ''
 const appBuildDate = appBuildTime ? appBuildTime.replace('T', ' ').replace(/\.\d{3}Z$/, 'Z') : ''
@@ -74,6 +78,7 @@ const menuSections = [
       { href: '/booking/bookings', label: '予約管理', icon: 'M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z' },
       { href: '/booking/menus', label: 'メニュー', icon: 'M4 6h16M4 10h16M4 14h16M4 18h16' },
       { href: '/booking/staff', label: 'スタッフ', icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z' },
+      { href: '/booking/notifications', label: '通知テンプレート', icon: 'M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9' },
       { href: '/events', label: 'イベント予約', icon: 'M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2H7a2 2 0 00-2 2v2m5-7v3m4-3v3' },
     ],
   },
@@ -117,7 +122,18 @@ function AccountSwitcher() {
   const { accounts, selectedAccount, setSelectedAccountId, loading } = useAccount()
   const [open, setOpen] = useState(false)
 
-  if (loading || accounts.length === 0) return null
+  // 読み込み中は消さずに固定高さのスケルトンを置く（ガクッと動くのを防ぐ）
+  if (loading) {
+    return (
+      <div className="border-b border-kumo-line px-3 py-3" aria-hidden="true">
+        <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-kumo-subtle">
+          操作中のLINEアカウント
+        </p>
+        <div className="h-12 rounded bg-kumo-line/50 animate-pulse" />
+      </div>
+    )
+  }
+  if (accounts.length === 0) return null
 
   const displayName = selectedAccount?.displayName || selectedAccount?.name || ''
 
@@ -140,7 +156,9 @@ function AccountSwitcher() {
           </div>
           <CaretDownIcon className={`ml-auto shrink-0 text-kumo-subtle transition-transform ${open ? 'rotate-180' : ''}`} size={16} />
         </DropdownMenu.Trigger>
-        <DropdownMenu.Content align="start" className="min-w-56">
+        {/* Kumo forwards style to the Positioner, but className to the inner Popup.
+            The portalled Positioner must sit above the mobile sidebar (z-50). */}
+        <DropdownMenu.Content align="start" className="min-w-56" style={{ zIndex: 60 }}>
           <DropdownMenu.Group>
             <DropdownMenu.Label>切り替えるLINEアカウント</DropdownMenu.Label>
             {accounts.map((account) => {
@@ -181,6 +199,8 @@ function NavIcon({ d }: { d: string }) {
 
 export default function Sidebar() {
   const pathname = usePathname()
+  // 稼働中 Worker の版（取れるまで・取れなければ焼き込み値）。
+  const appVersion = useRunningVersion(buildAppVersion)
   const [isOpen, setIsOpen] = useState(false)
   const [staffName, setStaffName] = useState<string | null>(null)
   const [staffRole, setStaffRole] = useState<string | null>(null)
@@ -194,10 +214,13 @@ export default function Sidebar() {
   // (裏の countUnanswered は messages_log 全走査を含む重い集計なので間隔は詰めない。)
   // チャット画面での status 変更・手動返信直後は UNANSWERED_REFRESH_EVENT で
   // 即時再取得する (ポーリング待ちだと操作してもバッジが減らないと感じるため)。
+  // ただし countUnanswered は重い集計なので、送信連打等でイベントが
+  // 連発しても 5 秒に 1 回にまとめる (デバウンス)。
   const [unansweredCount, setUnansweredCount] = useState<number>(0)
   const polling = useActivityPolling({
     intervalMs: 5 * 60_000,
     refreshEvent: UNANSWERED_REFRESH_EVENT,
+    eventDebounceMs: 5000,
     load: async (signal) => {
       const { api } = await import('@/lib/api')
       return api.inbox.unanswered.count({ signal })

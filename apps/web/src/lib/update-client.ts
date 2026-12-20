@@ -1,3 +1,4 @@
+import {getCsrfToken} from './api'
 import type {
   Manifest,
   CurrentVersion,
@@ -46,11 +47,6 @@ export function getManifestUrl(): string {
   return `${apiUrl()}/admin/manifest`
 }
 
-function adminKey(): string {
-  const v = process.env.NEXT_PUBLIC_ADMIN_API_KEY
-  if (!v) throw new Error('NEXT_PUBLIC_ADMIN_API_KEY not set')
-  return v
-}
 
 export async function getCurrentVersion(): Promise<CurrentVersion> {
   const r = await fetch(`${apiUrl()}/admin/version`)
@@ -69,7 +65,29 @@ export async function getCurrentVersion(): Promise<CurrentVersion> {
   }
 }
 
-export async function getManifest(): Promise<Manifest> {
+// `/admin/version` は無認証・ビルド時メタデータだけを返す読み取り専用の口で、
+// 1ページ内で複数の購読者（アップグレードバナーと sidebar のフッター版）が同じ
+// 答えを欲しがる。購読者ごとに叩くと同じ応答を2回取りに行くだけなので、
+// **取得中の1本**の Promise を共有する。
+//
+// 共有するのは取得中だけで、決着（成功・失敗とも）したら捨てる。成功した答えを
+// タブの寿命まで持ち続けると、同じタブでログイン画面を経て管理画面が再マウント
+// されたとき、その間に Worker が更新されていても古い版・ハッシュのままになり、
+// フッターが旧版を出し、バナーが適用済みの更新をもう一度案内してしまう。
+// 失敗も持ち越さない（一時的なネットワーク断をページ再読込まで引きずらない）。
+let currentVersionInFlight: Promise<CurrentVersion> | null = null
+
+export function getCurrentVersionCached(): Promise<CurrentVersion> {
+  if (!currentVersionInFlight) {
+    const p = getCurrentVersion().finally(() => {
+      if (currentVersionInFlight === p) currentVersionInFlight = null
+    })
+    currentVersionInFlight = p
+  }
+  return currentVersionInFlight
+}
+
+export async function getManifest(): Promise<Manifest & {signature?: {verified:boolean;kid?:string}}> {
   const r = await fetch(getManifestUrl(), { cache: 'no-store' })
   if (!r.ok) throw new Error(`manifest fetch failed ${r.status}`)
   return r.json() as Promise<Manifest>
@@ -78,7 +96,8 @@ export async function getManifest(): Promise<Manifest> {
 export async function startUpdate(): Promise<{ updateId: string }> {
   const r = await fetch(`${apiUrl()}/admin/update/start`, {
     method: 'POST',
-    headers: { 'x-admin-api-key': adminKey() },
+    credentials: 'include',
+    headers: { 'X-CSRF-Token': getCsrfToken() },
   })
   if (!r.ok) {
     const body = await r.text()
@@ -94,7 +113,7 @@ export async function getUpdateStatus(id: string): Promise<{
   error: string | null
 }> {
   const r = await fetch(`${apiUrl()}/admin/update/status/${id}`, {
-    headers: { 'x-admin-api-key': adminKey() },
+    credentials: 'include',
   })
   if (!r.ok) throw new Error(`status ${r.status}`)
   return r.json() as Promise<{
@@ -110,14 +129,8 @@ export function openUpdateStream(
   onEvent: (e: unknown) => void,
   onComplete: (final: unknown) => void,
 ): EventSource {
-  // KNOWN LIMITATION (Phase 6): EventSource cannot send custom request headers,
-  // but the worker's `/admin/update/stream/:id` requires `x-admin-api-key`.
-  // For Phase 6 we ship the structure and accept that the SSE connection will
-  // fail authentication at runtime — `startUpdate` and `getUpdateStatus` still
-  // work via fetch and the dashboard can poll status as a fallback.
-  // Phase 9 polish task: switch the gate to a cookie set at login OR add a
-  // signed query-param token. See task plan for `feat/upgrade-flow`.
-  const es = new EventSource(`${apiUrl()}/admin/update/stream/${id}`)
+  // Opaque owner cookie authenticates SSE; EventSource sends no bearer secret.
+  const es = new EventSource(`${apiUrl()}/admin/update/stream/${id}`, {withCredentials:true})
   es.addEventListener('progress', (m) =>
     onEvent(JSON.parse((m as MessageEvent).data)),
   )

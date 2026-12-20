@@ -2,7 +2,13 @@
 // Joined with bookings/menus/staff/line_accounts/friends for everything
 // the notification text renderer needs in one query.
 
-import type { BookingNotificationSender, NotificationKind } from './booking-notifier.js';
+import {
+  BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY,
+  parseBookingNotificationTemplates,
+  type BookingNotificationSender,
+  type BookingNotificationTemplateKind,
+  type NotificationKind,
+} from './booking-notifier.js';
 import { REMINDER_MAX_RETRY } from './booking-types.js';
 
 interface DueRow {
@@ -13,8 +19,10 @@ interface DueRow {
   starts_at: string;
   menu_name: string;
   staff_name: string;
+  friend_name: string | null;
   channel_access_token: string;
   line_user_id: string;
+  notification_templates: string | null;
 }
 
 export interface ProcessRemindersParams {
@@ -43,7 +51,11 @@ export async function processDueReminders(
               m.name AS menu_name,
               s.display_name AS staff_name,
               la.channel_access_token,
-              f.line_user_id
+              f.line_user_id,
+              f.display_name AS friend_name,
+              (SELECT value FROM account_settings a
+                WHERE a.line_account_id = b.line_account_id
+                  AND a.key = ?) AS notification_templates
          FROM booking_reminders r
          INNER JOIN bookings b ON b.id = r.booking_id
          INNER JOIN menus m ON m.id = b.menu_id
@@ -56,7 +68,11 @@ export async function processDueReminders(
           AND b.starts_at > ?       -- 開始時刻を過ぎた予約のリマインダは送らない
         LIMIT 100`,
     )
-    .bind(params.now.toISOString(), params.now.toISOString())
+    .bind(
+      BOOKING_NOTIFICATION_TEMPLATE_SETTING_KEY,
+      params.now.toISOString(),
+      params.now.toISOString(),
+    )
     .all<DueRow>();
 
   let sent = 0;
@@ -71,9 +87,13 @@ export async function processDueReminders(
         ctx: {
           menuName: row.menu_name,
           staffName: row.staff_name,
+          friendName: row.friend_name ?? undefined,
           startsAtJst: startsAtJst(row.starts_at),
           hoursBefore: params.reminderHoursBefore,
         },
+        template: parseBookingNotificationTemplates(row.notification_templates)[
+          kind as BookingNotificationTemplateKind
+        ],
       });
       await db
         .prepare(

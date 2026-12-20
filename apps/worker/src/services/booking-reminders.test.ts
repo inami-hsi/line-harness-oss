@@ -9,8 +9,10 @@ interface DueRow {
   starts_at: string;
   menu_name: string;
   staff_name: string;
+  friend_name?: string | null;
   channel_access_token: string;
   line_user_id: string;
+  notification_templates?: string | null;
 }
 
 function stubDB(due: DueRow[]) {
@@ -57,8 +59,10 @@ describe('processDueReminders', () => {
         starts_at: '2026-05-10T05:00:00Z',
         menu_name: 'カット',
         staff_name: '山田',
+        friend_name: '佐藤',
         channel_access_token: 'tok',
         line_user_id: 'U_xyz',
+        notification_templates: JSON.stringify({ day_before: '{予約者名}様、明日は{予約日時}です。' }),
       },
     ];
     const { db, updates } = stubDB(due);
@@ -75,6 +79,8 @@ describe('processDueReminders', () => {
         channelAccessToken: 'tok',
         toLineUserId: 'U_xyz',
         kind: 'day_before',
+        template: '{予約者名}様、明日は{予約日時}です。',
+        ctx: expect.objectContaining({ friendName: '佐藤' }),
       }),
     );
     expect(updates.find((u) => u.sql.includes("status='sent'"))).toBeTruthy();

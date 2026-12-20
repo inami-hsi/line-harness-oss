@@ -14,7 +14,10 @@ const availabilityMocks = {
 vi.mock('../services/availability.js', () => availabilityMocks);
 
 const notifierMocks = { sendBookingNotification: vi.fn() };
-vi.mock('../services/booking-notifier.js', () => notifierMocks);
+vi.mock('../services/booking-notifier.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/booking-notifier.js')>(),
+  ...notifierMocks,
+}));
 
 const { default: booking } = await import('./booking.js');
 
@@ -116,8 +119,10 @@ function scriptedDb(handlers: [string, Handler][]) {
         },
       };
     },
-    async batch(stmts: unknown[]) {
-      return stmts;
+    // D1 の batch は各文の実行結果を返す。ルート側は結果の meta.changes を見て
+    // 競合更新を判定するため、文そのものではなく run() の結果を返す必要がある。
+    async batch(stmts: { run: () => Promise<unknown> }[]) {
+      return Promise.all(stmts.map((stmt) => stmt.run()));
     },
   };
 }
@@ -320,5 +325,207 @@ describe('jstDayWindowUtc', () => {
     const { jstDayWindowUtc } = await import('./booking.js');
     expect(jstDayWindowUtc('2026-09-10').startUtc).toBe('2026-09-09T15:00:00.000Z');
     expect(jstDayWindowUtc('2026-11-09').startUtc).toBe('2026-11-08T15:00:00.000Z');
+  });
+});
+
+describe('PATCH /api/booking/admin/requests/:id cancel', () => {
+  test('cancels retryable reminders and sends a LINE cancellation notice', async () => {
+    notifierMocks.sendBookingNotification.mockClear();
+    const db = scriptedDb([
+      ['SELECT id, status, starts_at FROM bookings', {
+        first: { id: 'b1', status: 'confirmed', starts_at: '2026-12-10T05:00:00.000Z' },
+      }],
+      ['UPDATE bookings SET status', { run: { meta: { changes: 1 } } }],
+      ['UPDATE booking_reminders SET status', { run: { meta: { changes: 2 } } }],
+      ['SELECT b.starts_at', {
+        first: {
+          starts_at: '2026-12-10T05:00:00.000Z',
+          menu_name: '個別相談',
+          staff_name: '担当者',
+          channel_access_token: 'token',
+          line_user_id: 'U123',
+        },
+      }],
+    ]);
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext;
+    const { app, env } = makeApp(db);
+
+    const res = await app.request(
+      '/api/booking/admin/requests/b1?account_id=acc1',
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      },
+      env,
+      ctx,
+    );
+    await Promise.all(pending);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'cancelled' });
+    expect(db.calls.find((call) => call.sql.includes('UPDATE booking_reminders'))?.sql)
+      .toContain("status IN ('pending','failed')");
+    expect(notifierMocks.sendBookingNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'cancelled', toLineUserId: 'U123' }),
+    );
+  });
+});
+
+describe('booking notification templates', () => {
+  test('GET merges saved templates with defaults', async () => {
+    const db = scriptedDb([
+      ['SELECT value FROM account_settings', {
+        first: { value: JSON.stringify({ approved: '確定: {予約日時}' }) },
+      }],
+    ]);
+    const { app, env } = makeApp(db);
+    const res = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {},
+      env,
+    );
+    const body = await res.json() as { templates: Record<string, string>; customized: string[] };
+    expect(res.status).toBe(200);
+    expect(body.templates.approved).toBe('確定: {予約日時}');
+    expect(body.templates.cancelled).toContain('予約がキャンセルされました');
+    expect(body.customized).toEqual(['approved']);
+  });
+
+  test('PUT validates variables and saves only customized values', async () => {
+    const db = scriptedDb([
+      ['INSERT INTO account_settings', { run: { meta: { changes: 1 } } }],
+    ]);
+    const { app, env } = makeApp(db);
+    const res = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: { cancelled: '{予約者名}様、キャンセルしました。' } }),
+      },
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(db.calls.find((call) => call.sql.includes('INSERT INTO account_settings'))?.params)
+      .toContain(JSON.stringify({ cancelled: '{予約者名}様、キャンセルしました。' }));
+
+    const invalid = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: { approved: '{不明}です' } }),
+      },
+      env,
+    );
+    expect(invalid.status).toBe(422);
+    expect(await invalid.json()).toEqual({
+      error: 'unknown_template_variable',
+      kind: 'approved',
+      variables: ['{不明}'],
+    });
+  });
+});
+
+// 「有効」の保存。管理画面は 1/0 を、API 利用者は true/false を送る。
+describe('is_active is stored as sent (staff / menus)', () => {
+  type Call = { sql: string; binds: unknown[] };
+
+  function recordingDb() {
+    const calls: Call[] = [];
+    const db = {
+      prepare: (sql: string) => ({
+        bind: (...binds: unknown[]) => {
+          calls.push({ sql, binds });
+          return {
+            first: async () => null,
+            all: async () => ({ results: [] }),
+            run: async () => ({ meta: { changes: 1 } }),
+          };
+        },
+      }),
+    };
+    return { db, calls };
+  }
+
+  // SQL の ? の並びから、指定した列に渡された値を取り出す。
+  function boundValue(call: Call, column: string): unknown {
+    const insert = call.sql.match(/INSERT INTO \w+\s*\(([^)]+)\)/);
+    if (insert) {
+      const columns = insert[1].split(',').map((s) => s.trim());
+      return columns.includes(column) ? call.binds[columns.indexOf(column)] : undefined;
+    }
+    const setClause = call.sql.slice(call.sql.indexOf('SET'), call.sql.indexOf('WHERE'));
+    const columns = [...setClause.matchAll(/(\w+)\s*=\s*\?/g)].map((m) => m[1]);
+    return columns.includes(column) ? call.binds[columns.indexOf(column)] : undefined;
+  }
+
+  async function send(method: 'POST' | 'PUT', path: string, body: Record<string, unknown>) {
+    const { db, calls } = recordingDb();
+    const { app, env } = makeApp(db);
+    const res = await app.request(
+      `${path}?account_id=acc1`,
+      { method, body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } },
+      env,
+    );
+    const write = calls.find((c) => /^\s*(INSERT|UPDATE)/.test(c.sql));
+    return { status: res.status, stored: write ? boundValue(write, 'is_active') : undefined };
+  }
+
+  const staffBody = { name: '確認用', display_name: '確認用' };
+  const menuBody = { name: '確認用', duration_minutes: 30, base_price: 0 };
+  const off = [0, false, '0', 'false'];
+  const on = [1, true, '1', 'true'];
+
+  test.each(off)('PUT staff: %j is saved as OFF', async (value) => {
+    const r = await send('PUT', '/api/booking/admin/staff/s1', { ...staffBody, is_active: value });
+    expect(r).toEqual({ status: 200, stored: 0 });
+  });
+
+  test.each(on)('PUT staff: %j is saved as ON', async (value) => {
+    const r = await send('PUT', '/api/booking/admin/staff/s1', { ...staffBody, is_active: value });
+    expect(r).toEqual({ status: 200, stored: 1 });
+  });
+
+  test.each(off)('POST staff: %j creates the staff as OFF', async (value) => {
+    const r = await send('POST', '/api/booking/admin/staff', { ...staffBody, is_active: value });
+    expect(r).toEqual({ status: 201, stored: 0 });
+  });
+
+  test.each(on)('POST staff: %j creates the staff as ON', async (value) => {
+    const r = await send('POST', '/api/booking/admin/staff', { ...staffBody, is_active: value });
+    expect(r).toEqual({ status: 201, stored: 1 });
+  });
+
+  test('staff: omitted is_active keeps the default ON', async () => {
+    expect((await send('POST', '/api/booking/admin/staff', staffBody)).stored).toBe(1);
+    expect((await send('PUT', '/api/booking/admin/staff/s1', staffBody)).stored).toBe(1);
+  });
+
+  test.each(off)('PUT menu: %j is saved as OFF (with and without auto_tag_id)', async (value) => {
+    const withTag = await send('PUT', '/api/booking/admin/menus/m1', { ...menuBody, is_active: value, auto_tag_id: '' });
+    const withoutTag = await send('PUT', '/api/booking/admin/menus/m1', { ...menuBody, is_active: value });
+    expect(withTag).toEqual({ status: 200, stored: 0 });
+    expect(withoutTag).toEqual({ status: 200, stored: 0 });
+  });
+
+  test.each(on)('PUT menu: %j is saved as ON', async (value) => {
+    const r = await send('PUT', '/api/booking/admin/menus/m1', { ...menuBody, is_active: value });
+    expect(r).toEqual({ status: 200, stored: 1 });
+  });
+
+  test.each(off)('POST menu: %j creates the menu as OFF', async (value) => {
+    const r = await send('POST', '/api/booking/admin/menus', { ...menuBody, is_active: value });
+    expect(r).toEqual({ status: 201, stored: 0 });
+  });
+
+  test('menu: omitted is_active keeps the default ON', async () => {
+    expect((await send('POST', '/api/booking/admin/menus', menuBody)).stored).toBe(1);
+    expect((await send('PUT', '/api/booking/admin/menus/m1', menuBody)).stored).toBe(1);
   });
 });

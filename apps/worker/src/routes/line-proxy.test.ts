@@ -1,3 +1,4 @@
+// Auth storage is integration-tested in security-hardening.test.ts.
 import { describe, expect, test, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 
@@ -17,7 +18,8 @@ vi.mock('@line-crm/db', () => ({
   jstNow: vi.fn(() => '2026-08-02T12:00:00.000'),
 }));
 
-vi.mock('../middleware/auth.js', () => ({
+vi.mock('../middleware/auth.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../middleware/auth.js')>()),
   authenticateApiToken: vi.fn(async () => null),
 }));
 
@@ -60,6 +62,9 @@ import {
 } from '@line-crm/db';
 import { authenticateApiToken } from '../middleware/auth.js';
 import { lineProxy } from './line-proxy.js';
+import { dispatchLineProxyLocally } from '../services/local-line-proxy.js';
+import { pushViaHarnessProxy, replyViaHarnessProxy } from '../services/line-proxy-send.js';
+import type { Env } from '../index.js';
 
 type Exec = { sql: string; params: unknown[] };
 
@@ -217,6 +222,40 @@ function pushRequest(
     body: JSON.stringify(body),
   });
 }
+
+describe('Cloudflare Access', () => {
+  function accessRequiredEnv(): Env['Bindings'] {
+    return { ...env(fakeDb().db), ACCESS_REQUIRED: 'true' } as Env['Bindings'];
+  }
+
+  test('Worker-local push and reply reach LINE without an Access assertion', async () => {
+    const bindings = accessRequiredEnv();
+    const dispatch = (request: Request) => dispatchLineProxyLocally(request, bindings);
+    const messages = [{ type: 'text' as const, text: 'hello' }];
+
+    await pushViaHarnessProxy('https://worker.test', 'acc-token', USER_A, messages, undefined, dispatch);
+    await replyViaHarnessProxy('https://worker.test', 'acc-token', 'reply-token', messages, dispatch);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.line.me/v2/bot/message/push', expect.anything());
+    expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://api.line.me/v2/bot/message/reply', expect.anything());
+  });
+
+  test('HTTP requests still require an Access assertion even with a valid Bearer token', async () => {
+    const res = await setupApp().request(pushRequest('acc-token'), {}, accessRequiredEnv());
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: 'Cloudflare Access assertion required' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('Worker-local dispatch still rejects an unknown Bearer token', async () => {
+    const res = await dispatchLineProxyLocally(pushRequest('stranger-token'), accessRequiredEnv());
+
+    expect(res.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
 
 describe('auth', () => {
   test('no Authorization header → 401, upstream not called', async () => {
@@ -441,11 +480,15 @@ describe('push', () => {
     expect(lineClientMocks.getProfile).toHaveBeenCalledWith(newUser);
     expect(upsertFriend).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ lineUserId: newUser, displayName: 'New User' }),
+      expect.objectContaining({
+        lineUserId: newUser,
+        displayName: 'New User',
+        lineAccountId: 'acc-1',
+        accountMode: 'fill',
+      }),
     );
-    const accountPin = executed.find((e) => e.sql.includes('UPDATE friends SET line_account_id'));
-    expect(accountPin).toBeDefined();
-    expect(accountPin!.params).toEqual(['acc-1', 'friend-new']);
+    // Account is attributed inside upsertFriend's own write, not a follow-up UPDATE.
+    expect(executed.find((e) => e.sql.includes('UPDATE friends SET line_account_id'))).toBeUndefined();
     expect(createChat).toHaveBeenCalled();
   });
 

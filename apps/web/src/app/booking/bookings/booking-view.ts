@@ -65,3 +65,11 @@ export function isRecentlyReceived(
   const elapsed = now.getTime() - new Date(requestedAt).getTime()
   return elapsed >= 0 && elapsed <= withinHours * 60 * 60 * 1000
 }
+
+export function toJstDateTimeLocal(utcIso: string): string {
+  return new Date(new Date(utcIso).getTime() + 9 * 60 * 60_000).toISOString().slice(0, 16)
+}
+
+export function jstDateTimeLocalToUtc(value: string): string {
+  return new Date(`${value}:00+09:00`).toISOString()
+}

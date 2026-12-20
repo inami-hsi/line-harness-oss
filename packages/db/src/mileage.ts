@@ -403,6 +403,9 @@ const FRIEND_WALLET_SCOPE_SQL = `(
  * Resolve a wallet through friends.user_id when available. This makes balances
  * follow the same person across multiple LINE accounts without rewriting old
  * ledger rows; an unlinked friend still has a safe friend-scoped wallet.
+ * Collect matching entry IDs through the existing beneficiary indexes first.
+ * UNION deduplicates entries matching both user and friend scopes. Keeping the
+ * OR predicate on the ledger join makes SQLite scan the entire program ledger.
  */
 export async function getMileageSummaryForFriend(
   db: D1Database,
@@ -414,6 +417,17 @@ export async function getMileageSummaryForFriend(
     .prepare(
       `WITH identity AS (
          SELECT user_id FROM friends WHERE id = ?
+       ), wallet_ids AS (
+         SELECT id FROM mileage_ledger
+          WHERE program_id = ? AND beneficiary_friend_id = ?
+         UNION
+         SELECT id FROM mileage_ledger
+          WHERE program_id = ? AND beneficiary_user_id = (SELECT user_id FROM identity)
+         UNION
+         SELECT id FROM mileage_ledger
+          WHERE program_id = ? AND beneficiary_friend_id IN (
+            SELECT id FROM friends WHERE user_id = (SELECT user_id FROM identity)
+          )
        )
        SELECT mp.name AS program_name,
               COALESCE(SUM(CASE WHEN ml.status = 'available' THEN ml.amount ELSE 0 END), 0) AS available,
@@ -423,14 +437,11 @@ export async function getMileageSummaryForFriend(
               COALESCE(-SUM(CASE WHEN ml.entry_type = 'spend' AND ml.amount < 0
                                  THEN ml.amount ELSE 0 END), 0) AS spent
          FROM mileage_programs mp
-         LEFT JOIN identity ON 1 = 1
-         LEFT JOIN mileage_ledger ml
-           ON ml.program_id = mp.id
-          AND ${FRIEND_WALLET_SCOPE_SQL}
+         LEFT JOIN mileage_ledger ml ON ml.id IN (SELECT id FROM wallet_ids)
         WHERE mp.id = ?
         GROUP BY mp.id, mp.name`,
     )
-    .bind(friendId, friendId, programId)
+    .bind(friendId, programId, friendId, programId, programId, programId)
     .first<{
       program_name: string;
       available: number;
@@ -1426,7 +1437,7 @@ export async function processPendingMileageEvents(
 
   const due = await db
     .prepare(
-      `SELECT q.engagement_event_id
+      `SELECT q.engagement_event_id, q.attempts, q.updated_at
          FROM mileage_event_queue q
         WHERE q.status IN ('pending','failed')
           AND q.attempts < 5
@@ -1438,18 +1449,22 @@ export async function processPendingMileageEvents(
         LIMIT ?`,
     )
     .bind(now, limit)
-    .all<{ engagement_event_id: string }>();
+    .all<{ engagement_event_id: string; attempts: number; updated_at: string }>();
 
   const result: MileageQueueResult = { claimed: 0, processed: 0, failed: 0, granted: 0 };
   for (const item of due.results) {
+    // Attempts is the claim version, but a requeue may reset it to zero, so the
+    // number alone can repeat. The claim also requires the row to be unchanged
+    // since selection (updated_at), and result writes match processing_started_at.
     const claim = await db
       .prepare(
         `UPDATE mileage_event_queue
             SET status = 'processing', attempts = attempts + 1,
                 processing_started_at = ?, updated_at = ?, last_error = NULL
-          WHERE engagement_event_id = ? AND status IN ('pending','failed')`,
+          WHERE engagement_event_id = ? AND status IN ('pending','failed') AND attempts = ?
+            AND updated_at = ?`,
       )
-      .bind(now, now, item.engagement_event_id)
+      .bind(now, now, item.engagement_event_id, item.attempts, item.updated_at)
       .run();
     if ((claim.meta?.changes ?? 0) === 0) continue;
     result.claimed += 1;
@@ -1481,30 +1496,34 @@ export async function processPendingMileageEvents(
         occurredAt: event.occurred_at,
       }, historicalClaim);
       result.granted += projection.granted.length;
-      result.processed += 1;
-      await db
+      // processed/failed count only result writes this attempt committed;
+      // granted stays as-is because ledger entries are already written.
+      const completed = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'processed', processed_at = ?, processing_started_at = NULL,
                   updated_at = ?, last_error = NULL
-            WHERE engagement_event_id = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, event.id)
+        .bind(now, now, event.id, item.attempts + 1, now)
         .run();
+      result.processed += completed.meta?.changes ?? 0;
     } catch (error) {
-      result.failed += 1;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-      await db
+      const recorded = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'failed', processing_started_at = NULL,
                   available_at = CASE WHEN available_at = '${LEGACY_MILEAGE_HOLD}' THEN available_at
                     ELSE datetime(?, '+' || MIN(attempts * 5, 60) || ' minutes') END,
                   updated_at = ?, last_error = ?
-            WHERE engagement_event_id = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, message, item.engagement_event_id)
+        .bind(now, now, message, item.engagement_event_id, item.attempts + 1, now)
         .run();
+      result.failed += recorded.meta?.changes ?? 0;
     }
   }
   return result;
@@ -1519,6 +1538,36 @@ const FOLLOWING_MILESTONES = [
   { eventType: 'friend_following_365d', days: 365, name: '継続フォロー1年' },
 ] as const;
 
+/**
+ * True unless `friends.metadata.do_not_contact` is set (alias `f`).
+ *
+ * Suppressing values, decided per JSON type because apps write this flag
+ * through different serializers:
+ * - JSON `true`
+ * - a number equal to 1, compared numerically — `1`, `1.0` and `1e0` all
+ *   count (a text comparison would see '1.0' and miss it)
+ * - the strings `"true"` / `"1"`, case-insensitive, after stripping
+ *   surrounding tab / LF / VT / FF / CR / space. SQLite's one-argument trim()
+ *   only removes spaces, so the character set is passed explicitly.
+ *
+ * Everything else (`false`, `0`, `null`, other strings, arrays/objects, a
+ * missing key, non-object metadata) leaves the friend eligible.
+ *
+ * `friends.metadata` has no json_valid CHECK, and json_type/json_extract raise
+ * on malformed JSON, which would abort the whole statement — one corrupt row
+ * would stop the 6-hour milestone job for every friend. The json_valid guard
+ * turns malformed metadata into NULL, i.e. "not suppressed".
+ */
+const FRIEND_METADATA_JSON_SQL = `CASE WHEN json_valid(f.metadata) THEN f.metadata END`;
+const FRIEND_DO_NOT_CONTACT_VALUE_SQL = `json_extract(${FRIEND_METADATA_JSON_SQL}, '$.do_not_contact')`;
+const FRIEND_CONTACTABLE_SQL = `(CASE json_type(${FRIEND_METADATA_JSON_SQL}, '$.do_not_contact')
+              WHEN 'true' THEN 1
+              WHEN 'integer' THEN ${FRIEND_DO_NOT_CONTACT_VALUE_SQL} = 1
+              WHEN 'real' THEN ${FRIEND_DO_NOT_CONTACT_VALUE_SQL} = 1
+              WHEN 'text' THEN lower(trim(${FRIEND_DO_NOT_CONTACT_VALUE_SQL}, char(9, 10, 11, 12, 13, 32))) IN ('1', 'true')
+              ELSE 0
+            END) = 0`;
+
 export interface FollowingMileageReconcileResult {
   eventsCreated: number;
   queued: number;
@@ -1528,6 +1577,14 @@ export interface FollowingMileageReconcileResult {
  * Materialize registration/continuous-follow milestones in bounded chunks.
  * Called on the existing 6-hour cron. Historic accounts are gradually caught
  * up without a full-table write spike; normal queue processing remains 5-minutely.
+ *
+ * Eligibility only checked `is_following`, so a friend who unfollowed nothing
+ * (still `is_following = 1`) but whose data a business app had already erased
+ * per a deletion/opt-out request kept getting new milestone rows written for
+ * them indefinitely — contradicting "all your data has been deleted" sent to
+ * that person. `metadata.do_not_contact` (a generic, app-set JSON flag; no
+ * core schema column) is checked here so any app honoring such a request can
+ * suppress all further writes for that friend without a migration.
  */
 export async function enqueueFollowingMileageMilestones(
   db: D1Database,
@@ -1550,6 +1607,10 @@ export async function enqueueFollowingMileageMilestones(
          AND julianday(?) - julianday(f.current_follow_started_at) >= ${milestone.days}`;
     const insertBinds = milestone.days === 0 ? [now, limit] : [now, now, limit];
 
+    // The CASE fixes the evaluation order: the primary-key probe for an
+    // existing event runs first, so a caught-up run does not parse metadata
+    // for friends whose milestone is already recorded. As plain AND terms
+    // SQLite evaluates the JSON predicate before the correlated subquery.
     const inserted = await db
       .prepare(
         `INSERT OR IGNORE INTO engagement_events
@@ -1565,9 +1626,10 @@ export async function enqueueFollowingMileageMilestones(
            FROM friends f
           WHERE f.is_following = 1
             AND ${eligibilitySql}
-            AND NOT EXISTS (
-              SELECT 1 FROM engagement_events ee WHERE ee.id = ${eventIdSql}
-            )
+            AND CASE
+                  WHEN EXISTS (SELECT 1 FROM engagement_events ee WHERE ee.id = ${eventIdSql}) THEN 0
+                  ELSE ${FRIEND_CONTACTABLE_SQL}
+                END
           ORDER BY ${anchorSql} ASC, f.id ASC
           LIMIT ?`,
       )
@@ -1575,6 +1637,10 @@ export async function enqueueFollowingMileageMilestones(
       .run();
     totals.eventsCreated += inserted.meta?.changes ?? 0;
 
+    // Also recovers events whose queue row was never written (a run that died
+    // between the two statements). The flag is re-read here so a friend who
+    // opted out in the meantime is not queued — and so not awarded — on the
+    // retry. Events whose friend row is gone keep the previous behaviour.
     const queued = await db
       .prepare(
         `INSERT OR IGNORE INTO mileage_event_queue
@@ -1585,6 +1651,11 @@ export async function enqueueFollowingMileageMilestones(
             AND ee.source = 'line_relationship'
             AND NOT EXISTS (
               SELECT 1 FROM mileage_event_queue q WHERE q.engagement_event_id = ee.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM friends f
+               WHERE f.id = ee.actor_friend_id
+                 AND NOT (${FRIEND_CONTACTABLE_SQL})
             )
           ORDER BY ee.occurred_at ASC, ee.id ASC
           LIMIT ?`,

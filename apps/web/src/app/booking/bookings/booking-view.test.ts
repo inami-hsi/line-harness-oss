@@ -3,8 +3,10 @@ import type { BookingRequest } from '@/lib/api'
 import {
   getBookingTimeGroup,
   isRecentlyReceived,
+  jstDateTimeLocalToUtc,
   matchesTimeFilter,
   sortBookings,
+  toJstDateTimeLocal,
 } from './booking-view'
 
 const now = new Date('2026-08-15T06:00:00.000Z') // JST 15:00
@@ -50,5 +52,10 @@ describe('booking view helpers', () => {
   it('72時間以内の受付を新着と判定する', () => {
     expect(isRecentlyReceived('2026-08-13T06:00:00.000Z', now)).toBe(true)
     expect(isRecentlyReceived('2026-08-11T06:00:00.000Z', now)).toBe(false)
+  })
+
+  it('JSTの日時入力値とUTCを相互変換する', () => {
+    expect(toJstDateTimeLocal('2026-10-28T01:30:00.000Z')).toBe('2026-10-28T10:30')
+    expect(jstDateTimeLocalToUtc('2026-10-28T11:00')).toBe('2026-10-28T02:00:00.000Z')
   })
 })

@@ -1,3 +1,4 @@
+import { apiErrorMessage } from './api-error-message'
 import type {
   Friend,
   Tag,
@@ -97,6 +98,8 @@ export type ApiBroadcast = Omit<Broadcast, 'targetType'> & {
   dedupPriority: string[] | null;
   failedAccountIds: string[] | null;
   trackLinks: boolean;
+  /** Saved include/exclude conditions; honoured by send, scheduler and preview-count. */
+  segmentConditions?: import('@/components/broadcasts/segment-conditions').SegmentCondition | null;
 };
 
 export type BroadcastInsight = {
@@ -150,17 +153,20 @@ export function setCsrfToken(token: string | undefined | null): void {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /**
- * Non-2xx API responses. message keeps the legacy `API error: <status>` shape
- * (existing catch blocks render e.message), while `status` lets callers
- * branch on the code without parsing the string.
+ * Non-2xx API responses. Existing catch blocks render e.message, so the message
+ * is the user-facing explanation with what to do next (see api-error-message.ts);
+ * `status` and `code` (the server's `error` field) let callers branch without
+ * parsing the string.
  */
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
 
-  constructor(status: number) {
-    super(`API error: ${status}`)
+  constructor(status: number, code?: string) {
+    super(apiErrorMessage(status, code))
     this.name = 'ApiError'
     this.status = status
+    if (typeof code === 'string') this.code = code
   }
 }
 
@@ -181,7 +187,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
       ...options?.headers,
     },
   })
-  if (!res.ok) throw new ApiError(res.status)
+  if (!res.ok) {
+    // The server's `error` field names the blocker; non-JSON bodies keep the status-only message.
+    const payload = await res.json().catch(() => null) as { error?: string } | null
+    throw new ApiError(res.status, payload?.error)
+  }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
@@ -513,6 +523,7 @@ export const api = {
         targetTagId?: string | null
         scheduledAt?: string | null
         trackLinks?: boolean
+        segmentConditions?: import('@/components/broadcasts/segment-conditions').SegmentCondition | null
       }
     ) =>
       fetchApi<ApiResponse<ApiBroadcast>>(`/api/broadcasts/${id}`, {
@@ -650,6 +661,18 @@ export const api = {
       ),
     get: (id: string) =>
       fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),
+    // LINE Developers の Webhook URL をこの Worker の URL に自動設定する（owner のみ）。
+    // 別の URL が設定済みのときは 409 になるので、confirm=true で再実行して上書きする。
+    setWebhookEndpoint: (id: string, confirm = false) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; endpoint?: string; expectedUrl?: string }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
+        { method: 'PUT', body: JSON.stringify({ confirm }) },
+      ),
+    // 読み取りだけの再確認（設定は書き換えない）。
+    checkWebhookEndpoint: (id: string) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; matches?: boolean | null }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
+      ),
     create: (data: {
       channelId: string;
       name: string;
@@ -702,6 +725,14 @@ export const api = {
         body: JSON.stringify(data),
       })
     },
+    // 接続前の実接続テスト。何も保存しない。失敗時は reason（日本語化は line-credentials.ts）
+    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
+      fetchApi<{
+        success: boolean
+        reason?: 'token_invalid' | 'secret_mismatch' | 'channel_id_mismatch' | 'credentials_mismatch' | 'network' | 'bad_format'
+        data?: { displayName: string | null; basicId: string | null; pictureUrl: string | null }
+        error?: string
+      }>('/api/line-accounts/verify-credentials', { method: 'POST', body: JSON.stringify(data) }),
     delete: (id: string) =>
       fetchApi<ApiResponse<null>>(`/api/line-accounts/${id}`, { method: 'DELETE' }),
     updateOrder: (ordered: Array<{ id: string; displayOrder: number }>) =>
@@ -1778,10 +1809,26 @@ export interface BookingAvailabilityRule {
 export interface BookingGoogleCalendarConnection {
   id: string;
   calendar_id: string;
+  busy_calendar_ids: string[];
   auth_type: string;
   is_active: number;
   last_verified_at: string | null;
   last_error: string | null;
+}
+
+export type BookingNotificationTemplateKind =
+  | 'requested'
+  | 'approved'
+  | 'rescheduled'
+  | 'cancelled'
+  | 'day_before'
+  | 'hours_before';
+
+export type BookingNotificationTemplates = Record<BookingNotificationTemplateKind, string>;
+
+export interface BookingNotificationTemplateResponse {
+  templates: BookingNotificationTemplates;
+  customized: BookingNotificationTemplateKind[];
 }
 
 function withAccount(path: string, accountId: string): string {
@@ -1789,6 +1836,18 @@ function withAccount(path: string, accountId: string): string {
 }
 
 export const bookingApi = {
+  getNotificationTemplates: (accountId: string) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+    ),
+  putNotificationTemplates: (
+    accountId: string,
+    templates: BookingNotificationTemplates,
+  ) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+      { method: 'PUT', body: JSON.stringify({ templates }) },
+    ),
   // Menus
   listMenus: (accountId: string) =>
     fetchApi<{ menus: BookingMenu[] }>(withAccount('/api/booking/admin/menus', accountId)),
@@ -1903,6 +1962,11 @@ export const bookingApi = {
       withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
       { method: 'PUT', body: JSON.stringify({ calendar_id: calendarId }) },
     ),
+  putGoogleBusyCalendars: (accountId: string, staffId: string, busyCalendarIds: string[]) =>
+    fetchApi<{ ok: true; busy_calendar_ids: string[]; last_verified_at: string }>(
+      withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
+      { method: 'PUT', body: JSON.stringify({ busy_calendar_ids: busyCalendarIds }) },
+    ),
   deleteGoogleCalendar: (accountId: string, staffId: string) =>
     fetchApi<{ ok: true }>(
       withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
@@ -1921,6 +1985,11 @@ export const bookingApi = {
     fetchApi<{ status: string }>(
       withAccount(`/api/booking/admin/requests/${id}`, accountId),
       { method: 'PATCH', body: JSON.stringify({ action }) },
+    ),
+  rescheduleRequest: (accountId: string, id: string, startsAt: string) =>
+    fetchApi<{ status: string; starts_at: string; ends_at: string }>(
+      withAccount(`/api/booking/admin/requests/${id}/schedule`, accountId),
+      { method: 'PATCH', body: JSON.stringify({ starts_at: startsAt }) },
     ),
   pendingCount: (accountId: string) =>
     fetchApi<{ count: number }>(withAccount('/api/booking/admin/pending-count', accountId)),

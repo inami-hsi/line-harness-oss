@@ -858,6 +858,8 @@ function WebinarApp({ ctx, slug }: { ctx: WebinarContext; slug: string }) {
   // PC の横長ウィンドウで video (w-full) が画面高を食い尽くしてチャット欄が
   // 潰れないよう、全体をスマホ幅カラム (max-w-md) に閉じ込めて中央寄せする。
   // スマホでは max-w-md は効かないので挙動不変。
+  const endCta = state.ctas[state.ctas.length - 1] ?? null;
+
   return (
     <div className="flex h-dvh justify-center bg-gray-900 text-white">
       <div className="flex h-full w-full max-w-md flex-col">
@@ -899,6 +901,14 @@ function WebinarApp({ ctx, slug }: { ctx: WebinarContext; slug: string }) {
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/80">
             <p className="text-lg font-bold">配信は終了しました</p>
             <p className="mt-2 text-sm text-gray-300">ご視聴ありがとうございました</p>
+            {endCta && (
+              <button
+                onClick={() => openCta(endCta)}
+                className="mt-5 rounded-full bg-[#06C755] px-6 py-3 text-sm font-bold text-white active:opacity-80"
+              >
+                {endCta.buttonLabel}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1302,7 +1312,9 @@ function FormSheet({
                 <p className="text-2xl">🎉</p>
                 <p className="mt-2 text-lg font-bold">回答を送信しました</p>
                 <p className="mt-1 text-sm text-gray-500">
-                  空いている15分枠を1つ選んでください。
+                  {consultation
+                    ? `空いている${consultation.menu.durationMinutes}分枠を1つ選んでください。`
+                    : '空いている枠を1つ選んでください。'}
                 </p>
                 {(consultation?.fallbackUrl || completionUrl) && (
                   <button
@@ -1501,7 +1513,7 @@ function FormSheet({
                     : `あと${remainingRequiredCount}項目を選択`}
               </button>
               <p className="mt-2 text-center text-xs text-gray-500">
-                送信後、空いている15分枠を選べます
+                送信後、空いている枠を選べます
               </p>
             </div>
           </div>

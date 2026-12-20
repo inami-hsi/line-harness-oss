@@ -36,6 +36,7 @@ interface DbOptions {
     meet_url: string | null;
   } | null;
   insertChanges?: number;
+  statusAfterProvisioning?: string;
 }
 
 function fakeDb(options: DbOptions = {}): D1Database {
@@ -57,6 +58,9 @@ function fakeDb(options: DbOptions = {}): D1Database {
         }
         if (sql.includes('SELECT ends_at, external_event_id')) {
           return { ends_at: '2026-08-20T01:15:00.000Z', external_event_id: 'event-existing' };
+        }
+        if (sql.includes('SELECT status FROM bookings')) {
+          return { status: options.statusAfterProvisioning ?? 'confirmed' };
         }
         if (sql.includes('SELECT f.line_user_id')) {
           return { line_user_id: 'U123', channel_access_token: 'line-token' };
@@ -103,6 +107,41 @@ beforeEach(() => {
 });
 
 describe('getWebinarConsultationAvailability', () => {
+  test('Cloud broker接続はGoogle client secretをテナントへ複製せずに利用できる', async () => {
+    mocks.getStaffCalendarConnection.mockResolvedValue({
+      id: 'connection-1', calendar_id: 'primary', auth_type: 'oauth',
+      access_token: null, refresh_token: 'lhc1.test-only',
+    });
+    const credentials = {
+      calendarBrokerUrl: 'https://theharness.cloud', calendarTenantId: 'tenant-1',
+      calendarBrokerSecret: 'test-only',
+    };
+    const result = await getWebinarConsultationAvailability(fakeDb(), { ...base, credentials });
+    expect(result.calendarReady).toBe(true);
+    await expect(bookWebinarConsultation(fakeDb(), {
+      ...base, credentials, startsAt: '2026-08-20T01:00:00.000Z',
+      proxyBaseUrl: 'https://worker.example.com',
+    })).resolves.toMatchObject({ status: 'confirmed', created: true });
+    expect(mocks.syncConfirmedBookingToGoogle).toHaveBeenCalledWith(
+      expect.anything(), credentials, expect.any(String), { addGoogleMeet: true },
+    );
+  });
+
+  test('broker設定不足は直接OAuth資格情報があっても接続済みと扱わない', async () => {
+    mocks.getStaffCalendarConnection.mockResolvedValue({
+      id: 'connection-1', calendar_id: 'primary', auth_type: 'oauth',
+      access_token: null, refresh_token: 'lhc1.test-only',
+    });
+    const credentials = { oauthClientId: 'client', oauthClientSecret: 'secret' };
+    const result = await getWebinarConsultationAvailability(fakeDb(), { ...base, credentials });
+    expect(result.calendarReady).toBe(false);
+    await expect(bookWebinarConsultation(fakeDb(), {
+      ...base, credentials, startsAt: '2026-08-20T01:00:00.000Z',
+      proxyBaseUrl: 'https://worker.example.com',
+    })).rejects.toMatchObject({ code: 'calendar_not_configured' });
+    expect(mocks.syncConfirmedBookingToGoogle).not.toHaveBeenCalled();
+  });
+
   test('実際の空き枠をUTC日時付きで返す', async () => {
     const result = await getWebinarConsultationAvailability(fakeDb(), base);
     expect(result).toMatchObject({
@@ -175,6 +214,17 @@ describe('bookWebinarConsultation', () => {
     })).rejects.toBeInstanceOf(WebinarConsultationError);
     const prepare = db.prepare as unknown as ReturnType<typeof vi.fn>;
     expect(prepare.mock.calls.some(([sql]) => String(sql).includes("status='cancelled'"))).toBe(true);
+    expect(mocks.pushViaHarnessProxy).not.toHaveBeenCalled();
+  });
+
+  test('Meet作成中に取り消された予約は相談と予定を後始末し、確定通知を送らない', async () => {
+    await expect(bookWebinarConsultation(fakeDb({ statusAfterProvisioning: 'cancelled' }), {
+      ...base,
+      startsAt: '2026-08-20T01:00:00.000Z',
+      proxyBaseUrl: 'https://worker.example.com',
+    })).rejects.toBeInstanceOf(WebinarConsultationError);
+    expect(mocks.cancelMeetConsultation).toHaveBeenCalledWith(expect.anything(), 'event-1', base.now);
+    expect(mocks.removeBookingFromGoogle).toHaveBeenCalled();
     expect(mocks.pushViaHarnessProxy).not.toHaveBeenCalled();
   });
 

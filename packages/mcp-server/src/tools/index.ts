@@ -33,6 +33,7 @@ import { registerRunLottery } from "./run-lottery.js";
 import { registerManagePoints } from "./manage-points.js";
 import { registerAuditChurn } from "./audit-churn.js";
 import { registerManageWebinarVideo } from "./manage-webinar-video.js";
+import { registerManageWebhookEndpoint } from "./manage-webhook-endpoint.js";
 
 export function registerAllTools(server: McpServer): void {
   registerSendMessage(server);
@@ -69,4 +70,5 @@ export function registerAllTools(server: McpServer): void {
   registerManagePoints(server);
   registerAuditChurn(server);
   registerManageWebinarVideo(server);
+  registerManageWebhookEndpoint(server);
 }

@@ -1,3 +1,4 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono } from 'hono';
 import { LineClient } from '@line-crm/line-sdk';
 import {
@@ -8,6 +9,7 @@ import {
   updateLineAccountFields,
   updateLineAccountOrder,
   deleteLineAccount,
+  getLatestRiskLevel,
 } from '@line-crm/db';
 import type { LineAccount as DbLineAccount } from '@line-crm/db';
 import { requireRole } from '../middleware/role-guard.js';
@@ -21,8 +23,42 @@ import type { FollowerImportClient } from '../services/follower-import.js';
 import type { Env } from '../index.js';
 import { countAccountMonthlyMessages, jstYyyyMmDd } from '../services/quota.js';
 import { countDeliverableAudience } from '../services/quota-alert.js';
+import {
+  buildConnectionHealth,
+  type ConnectionHealth,
+} from '../services/connection-health.js';
+import {
+  expectedWebhookUrl,
+  probeWebhookEndpoint,
+  setWebhookEndpointWithConfirm,
+} from '../services/webhook-endpoint.js';
 
-const lineAccounts = new Hono<Env>();
+const lineAccounts = createAuthorizedRouter<Env>();
+
+/** Origin used for webhook endpoint expectations (same rule as webhook.ts). */
+function workerOrigin(c: { env: Env['Bindings']; req: { url: string } }): string {
+  return c.env.WORKER_URL || new URL(c.req.url).origin;
+}
+
+/**
+ * B-10: after an account is added or its credentials rotated, read the
+ * webhook URL registered on the channel and run LINE's /webhook/test. The
+ * probe never throws and results land in the account_settings KVS for the
+ * connection-health endpoint — account registration must not fail because a
+ * probe (or its KVS write) did.
+ */
+async function recordWebhookHealthAfterChange(
+  db: D1Database,
+  env: Env['Bindings'],
+  account: DbLineAccount,
+): Promise<void> {
+  try {
+    const client = new LineClient(account.channel_access_token);
+    await probeWebhookEndpoint(db, client, account.id, expectedWebhookUrl(env.WORKER_URL));
+  } catch (err) {
+    console.error('[line-accounts] webhook endpoint probe failed (non-fatal)', err);
+  }
+}
 
 function serializeLineAccount(row: DbLineAccount) {
   return {
@@ -94,6 +130,73 @@ async function fetchBotProfile(accessToken: string): Promise<{ displayName?: str
     return {};
   }
 }
+
+// POST /api/line-accounts/verify-credentials — 接続前の実接続テスト（何も保存しない）。
+// 貼り付けた 3 点を LINE に当てて、どれが違うかを理由コードで返す。
+// 値はログにも応答にも出さない。メッセージ送信ではないので api.line.me 直接でよい
+// （送信は LINE API プロキシ経由のルール: docs/LINE-API-PROXY.md）。
+lineAccounts.post('/api/line-accounts/verify-credentials', requireRole('owner'), async (c) => {
+  let body: { channelId?: unknown; channelSecret?: unknown; channelAccessToken?: unknown };
+  try {
+    const parsed: unknown = await c.req.json();
+    if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object');
+    body = parsed as typeof body;
+  } catch {
+    return c.json({ success: false, reason: 'bad_format' }, 400);
+  }
+  const clean = (v: unknown) => (typeof v === 'string' ? v.replace(/[\s\u3000]+/g, '') : '');
+  const channelId = clean(body.channelId);
+  const channelSecret = clean(body.channelSecret);
+  const token = clean(body.channelAccessToken);
+  if (!/^\d{8,12}$/.test(channelId) || !/^[0-9a-fA-F]{32}$/.test(channelSecret) || token.length < 100) {
+    return c.json({ success: false, reason: 'bad_format' }, 400);
+  }
+  try {
+    // 1) token: bot/info が 200 なら有効（表示名も返る）
+    const info = await fetch('https://api.line.me/v2/bot/info', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (info.status === 401 || info.status === 403) {
+      return c.json({ success: false, reason: 'token_invalid' });
+    }
+    if (!info.ok) return c.json({ success: false, reason: 'network' });
+    const bot = (await info.json()) as { userId?: string; displayName?: string; basicId?: string; pictureUrl?: string };
+
+    // 2) Channel ID + secret の組: ステートレス token の発行が通れば一致
+    // https://developers.line.biz/en/reference/messaging-api/#issue-stateless-channel-access-token
+    const issued = await fetch('https://api.line.me/oauth2/v3/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: channelId,
+        client_secret: channelSecret,
+      }),
+    });
+    if (issued.status === 400 || issued.status === 401) {
+      return c.json({ success: false, reason: 'secret_mismatch' });
+    }
+    if (!issued.ok) return c.json({ success: false, reason: 'network' });
+
+    // 3) 同じチャネルの値か: ID+secret で発行した token と貼られた長期 token が同じ Bot を指すか
+    const issuedBody = (await issued.json().catch(() => null)) as { access_token?: string } | null;
+    if (!issuedBody?.access_token) return c.json({ success: false, reason: 'network' });
+    const info2 = await fetch('https://api.line.me/v2/bot/info', {
+      headers: { Authorization: `Bearer ${issuedBody.access_token}` },
+    });
+    if (!info2.ok) return c.json({ success: false, reason: 'network' });
+    const bot2 = (await info2.json()) as { userId?: string; basicId?: string };
+    const sameBot = bot.userId && bot2.userId ? bot.userId === bot2.userId : (bot.basicId ?? '') === (bot2.basicId ?? '');
+    if (!sameBot) return c.json({ success: false, reason: 'credentials_mismatch' });
+
+    return c.json({
+      success: true,
+      data: { displayName: bot.displayName ?? null, basicId: bot.basicId ?? null, pictureUrl: bot.pictureUrl ?? null },
+    });
+  } catch {
+    return c.json({ success: false, reason: 'network' });
+  }
+});
 
 // GET /api/line-accounts - list all (with LINE profile + stats)
 lineAccounts.get('/api/line-accounts', async (c) => {
@@ -299,10 +402,105 @@ lineAccounts.get('/api/line-accounts/delivery-health', async (c) => {
   }
 });
 
+// GET /api/line-accounts/:id/webhook-endpoint — B-10 probe.
+// Reads the webhook URL registered on the LINE channel, compares it with this
+// Worker's expected URL, and runs LINE's /webhook/test. Results are persisted
+// for the connection-health check below. Read-only against LINE.
+lineAccounts.get('/api/line-accounts/:id/webhook-endpoint', async (c) => {
+  try {
+    const account = await getLineAccountById(c.env.DB, c.req.param('id')!);
+    if (!account) {
+      return c.json({ success: false, error: 'LINE account not found' }, 404);
+    }
+    const expectedUrl = expectedWebhookUrl(workerOrigin(c));
+    const probe = await probeWebhookEndpoint(
+      c.env.DB,
+      new LineClient(account.channel_access_token),
+      account.id,
+      expectedUrl,
+    );
+    return c.json({ success: true, data: probe });
+  } catch (err) {
+    console.error('GET /api/line-accounts/:id/webhook-endpoint error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// PUT /api/line-accounts/:id/webhook-endpoint — B-10 fix (owner only).
+// Overwrites the channel's webhook URL with this Worker's expected URL.
+// Requires confirm=true: an existing URL that differs (someone else's receiver,
+// or another tool's endpoint) is never silently overwritten. A body `endpoint`
+// override is judged against the Worker's expected URL, never against itself —
+// pointing the channel elsewhere is recorded as a mismatch in health, not ok.
+lineAccounts.put('/api/line-accounts/:id/webhook-endpoint', requireRole('owner'), async (c) => {
+  try {
+    const account = await getLineAccountById(c.env.DB, c.req.param('id')!);
+    if (!account) {
+      return c.json({ success: false, error: 'LINE account not found' }, 404);
+    }
+    const body = await c.req.json<{ confirm?: boolean; endpoint?: string }>().catch(() => ({}) as { confirm?: boolean; endpoint?: string });
+    const expectedUrl = expectedWebhookUrl(workerOrigin(c));
+    const target = typeof body.endpoint === 'string' && body.endpoint.trim() !== ''
+      ? body.endpoint.trim()
+      : expectedUrl;
+    const outcome = await setWebhookEndpointWithConfirm(
+      c.env.DB,
+      new LineClient(account.channel_access_token),
+      account.id,
+      target,
+      body.confirm === true,
+      expectedUrl,
+    );
+    if (!outcome.ok && outcome.requiresConfirm) {
+      return c.json({ success: false, requiresConfirm: true, error: outcome.error, data: { expectedUrl } }, 409);
+    }
+    // URL の書き込みは済んでいて「Webhookの利用」がオフ・受信テスト未成功なだけなら、
+    // サーバー障害ではない。probe の status と warning で次の手を伝える。
+    // この Worker 以外を指定した・向いた場合と、書き込み自体の失敗は 502 のまま。
+    // 指定先は、直後の読み取りに失敗して matches が分からなくてもリクエストで判定できる。
+    if (!outcome.ok && (target !== expectedUrl || !outcome.probe || outcome.probe.matches === false)) {
+      return c.json({ success: false, error: outcome.error ?? 'Webhook endpoint update failed' }, 502);
+    }
+    return c.json({ success: true, data: outcome.probe });
+  } catch (err) {
+    console.error('PUT /api/line-accounts/:id/webhook-endpoint error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// GET /api/line-accounts/:id/connection-health — PLAN.md 1-1 contract (B-05/B-10).
+// Same JSON as MCP account_summary surfaces: checkedAt / accountId / platform /
+// overall / checks[] with id・status・summary・evidence・nextAction.
+// ?refresh=true re-runs the live webhook endpoint + test probes on the spot.
+lineAccounts.get('/api/line-accounts/:id/connection-health', async (c) => {
+  try {
+    const account = await getLineAccountById(c.env.DB, c.req.param('id')!);
+    if (!account) {
+      return c.json({ success: false, error: 'LINE account not found' }, 404);
+    }
+    const refresh = c.req.query('refresh') === 'true';
+    const riskLevel = await getLatestRiskLevel(c.env.DB, account.id);
+    const data: ConnectionHealth = await buildConnectionHealth(c.env.DB, account, {
+      refresh,
+      riskLevel,
+      ...(refresh
+        ? {
+            client: new LineClient(account.channel_access_token),
+            expectedUrl: expectedWebhookUrl(workerOrigin(c)),
+          }
+        : {}),
+    });
+    return c.json({ success: true, data });
+  } catch (err) {
+    console.error('GET /api/line-accounts/:id/connection-health error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
 // GET /api/line-accounts/:id - get single (secrets masked; staff sees none at all)
 lineAccounts.get('/api/line-accounts/:id', async (c) => {
   try {
-    const account = await getLineAccountById(c.env.DB, c.req.param('id'));
+    const account = await getLineAccountById(c.env.DB, c.req.param('id')!);
     if (!account) {
       return c.json({ success: false, error: 'LINE account not found' }, 404);
     }
@@ -325,7 +523,7 @@ lineAccounts.get('/api/line-accounts/:id/follower-insight', async (c) => {
       return c.json({ success: false, error: 'date query is required in yyyyMMdd format' }, 400);
     }
 
-    const account = await getLineAccountById(c.env.DB, c.req.param('id'));
+    const account = await getLineAccountById(c.env.DB, c.req.param('id')!);
     if (!account) {
       return c.json({ success: false, error: 'LINE account not found' }, 404);
     }
@@ -598,6 +796,11 @@ lineAccounts.post('/api/line-accounts', requireRole('owner'), async (c) => {
     } catch (err) {
       console.error('[line-accounts] failed to auto-enroll into main pool', err);
     }
+
+    // B-10: probe the channel's webhook URL right after registration so a
+    // misconfigured URL / inactive toggle shows up in connection health
+    // immediately instead of surfacing as "no events arrive".
+    await recordWebhookHealthAfterChange(c.env.DB, c.env, account);
 
     return c.json({ success: true, data: serializeLineAccountFull(account) }, 201);
   } catch (err) {
@@ -880,6 +1083,12 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
       }
     }
 
+    // B-10: a credential rotation invalidates the previous webhook probe —
+    // re-probe (non-fatal) so connection health reflects the current token.
+    if (credentialsTouched) {
+      await recordWebhookHealthAfterChange(c.env.DB, c.env, updated);
+    }
+
     // Masked, not full: an update may touch only non-secret fields (or send an
     // empty body), in which case the echoed secrets would be the *stored* ones —
     // reopening exactly the read path the GET masking above closes.
@@ -893,10 +1102,26 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
 // DELETE /api/line-accounts/:id - delete
 lineAccounts.delete('/api/line-accounts/:id', requireRole('owner'), async (c) => {
   try {
-    await deleteLineAccount(c.env.DB, c.req.param('id')!);
+    const result = await deleteLineAccount(c.env.DB, c.req.param('id')!);
+    if (!result.deleted) {
+      return c.json(
+        {
+          success: false,
+          error: `このアカウントには${result.blockers.join('・')}が残っているため削除できません。使わない場合は、削除せずに「無効」にしてください。`,
+        },
+        409,
+      );
+    }
     return c.json({ success: true, data: null });
   } catch (err) {
     console.error('DELETE /api/line-accounts/:id error:', err);
+    // 上の確認に無い参照が残っていた場合も、再試行では直らないので理由を返す。
+    if (/FOREIGN KEY constraint failed/i.test(err instanceof Error ? err.message : String(err))) {
+      return c.json(
+        { success: false, error: 'このアカウントに紐づくデータが残っているため削除できません。使わない場合は、削除せずに「無効」にしてください。' },
+        409,
+      );
+    }
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

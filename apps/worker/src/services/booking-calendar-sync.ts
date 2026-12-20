@@ -6,9 +6,12 @@ import {
   type GoogleCalendarCredentials,
 } from './google-oauth.js';
 
+const GOOGLE_BUSY_BUFFER_MS = 30 * 60_000;
+
 export interface StaffCalendarConnection {
   id: string;
   calendar_id: string;
+  busy_calendar_ids_json?: string;
   auth_type: string;
   access_token: string | null;
   refresh_token: string | null;
@@ -21,7 +24,7 @@ export async function getStaffCalendarConnection(
 ): Promise<StaffCalendarConnection | null> {
   return db
     .prepare(
-      `SELECT id, calendar_id, auth_type, access_token, refresh_token
+      `SELECT id, calendar_id, busy_calendar_ids_json, auth_type, access_token, refresh_token
          FROM google_calendar_connections
         WHERE line_account_id = ? AND staff_id = ? AND is_active = 1
         LIMIT 1`,
@@ -30,10 +33,23 @@ export async function getStaffCalendarConnection(
     .first<StaffCalendarConnection>();
 }
 
-async function clientForConnection(
+function busyCalendarIds(connection: StaffCalendarConnection): string[] {
+  let extra: unknown = [];
+  try {
+    extra = JSON.parse(connection.busy_calendar_ids_json || '[]');
+  } catch {
+    extra = [];
+  }
+  return [...new Set([
+    connection.calendar_id,
+    ...(Array.isArray(extra) ? extra.filter((id): id is string => typeof id === 'string') : []),
+  ].map((id) => id.trim()).filter(Boolean))];
+}
+
+async function accessTokenForConnection(
   connection: StaffCalendarConnection,
   credentials: GoogleCalendarCredentials,
-): Promise<GoogleCalendarClient> {
+): Promise<string> {
   let accessToken: string | null | undefined;
   if (connection.auth_type === 'service_account') {
     accessToken = await getGoogleServiceAccountToken(credentials);
@@ -57,6 +73,14 @@ async function clientForConnection(
     accessToken = connection.access_token;
   }
   if (!accessToken) throw new Error('google_calendar_access_token_missing');
+  return accessToken;
+}
+
+async function clientForConnection(
+  connection: StaffCalendarConnection,
+  credentials: GoogleCalendarCredentials,
+): Promise<GoogleCalendarClient> {
+  const accessToken = await accessTokenForConnection(connection, credentials);
   return new GoogleCalendarClient({ calendarId: connection.calendar_id, accessToken });
 }
 
@@ -67,8 +91,16 @@ export async function getStaffGoogleBusy(
 ): Promise<BusyInterval[] | null> {
   const connection = await getStaffCalendarConnection(db, input.lineAccountId, input.staffId);
   if (!connection) return null;
-  const client = await clientForConnection(connection, credentials);
-  return client.getFreeBusy(input.timeMin, input.timeMax);
+  const accessToken = await accessTokenForConnection(connection, credentials);
+  const timeMin = new Date(new Date(input.timeMin).getTime() - GOOGLE_BUSY_BUFFER_MS).toISOString();
+  const timeMax = new Date(new Date(input.timeMax).getTime() + GOOGLE_BUSY_BUFFER_MS).toISOString();
+  const results = await Promise.all(busyCalendarIds(connection).map((calendarId) =>
+    new GoogleCalendarClient({ calendarId, accessToken }).getFreeBusy(timeMin, timeMax),
+  ));
+  return results.flat().map((interval) => ({
+    start: new Date(new Date(interval.start).getTime() - GOOGLE_BUSY_BUFFER_MS).toISOString(),
+    end: new Date(new Date(interval.end).getTime() + GOOGLE_BUSY_BUFFER_MS).toISOString(),
+  }));
 }
 
 export async function verifyStaffCalendarConnection(
@@ -127,6 +159,7 @@ export async function syncConfirmedBookingToGoogle(
   const connection: StaffCalendarConnection = {
     id: row.connection_id,
     calendar_id: row.calendar_id,
+    busy_calendar_ids_json: '[]',
     auth_type: row.auth_type,
     access_token: row.access_token,
     refresh_token: row.refresh_token,
@@ -191,9 +224,53 @@ export async function removeBookingFromGoogle(
   const client = await clientForConnection({
     id: row.id,
     calendar_id: row.external_calendar_id,
+    busy_calendar_ids_json: '[]',
     auth_type: row.auth_type,
     access_token: row.access_token,
     refresh_token: row.refresh_token,
   }, credentials);
   await client.deleteEvent(row.external_event_id);
+}
+
+export async function updateBookingTimeInGoogle(
+  db: D1Database,
+  credentials: GoogleCalendarCredentials,
+  bookingId: string,
+  start: string,
+  end: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT b.external_event_id, b.external_calendar_id,
+              gc.id, gc.auth_type, gc.access_token, gc.refresh_token
+         FROM bookings b
+         LEFT JOIN google_calendar_connections gc
+           ON gc.calendar_id = b.external_calendar_id
+          AND gc.staff_id = b.staff_id
+          AND gc.is_active = 1
+        WHERE b.id = ?`,
+    )
+    .bind(bookingId)
+    .first<{
+      external_event_id: string | null;
+      external_calendar_id: string | null;
+      id: string | null;
+      auth_type: string | null;
+      access_token: string | null;
+      refresh_token: string | null;
+    }>();
+  if (!row?.external_event_id) return false;
+  if (!row.external_calendar_id || !row.id || !row.auth_type) {
+    throw new Error('google_calendar_connection_missing');
+  }
+  const client = await clientForConnection({
+    id: row.id,
+    calendar_id: row.external_calendar_id,
+    busy_calendar_ids_json: '[]',
+    auth_type: row.auth_type,
+    access_token: row.access_token,
+    refresh_token: row.refresh_token,
+  }, credentials);
+  await client.updateEventTime(row.external_event_id, start, end);
+  return true;
 }
