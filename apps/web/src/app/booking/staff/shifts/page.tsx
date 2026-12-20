@@ -11,7 +11,7 @@ import { Button } from '@cloudflare/kumo/components/button'
 import { Checkbox } from '@cloudflare/kumo/components/checkbox'
 import { Dialog } from '@cloudflare/kumo/components/dialog'
 import { Empty } from '@cloudflare/kumo/components/empty'
-import { Input } from '@cloudflare/kumo/components/input'
+import { Input, InputArea } from '@cloudflare/kumo/components/input'
 import { LayerCard } from '@cloudflare/kumo/components/layer-card'
 import { Loader } from '@cloudflare/kumo/components/loader'
 import { Table } from '@cloudflare/kumo/components/table'
@@ -47,6 +47,7 @@ export default function StaffShiftsPage() {
   const [shifts, setShifts] = useState<BookingShift[]>([])
   const [template, setTemplate] = useState<WeeklyTemplate>(DEFAULT_TEMPLATE)
   const [calendarId, setCalendarId] = useState('')
+  const [busyCalendarIds, setBusyCalendarIds] = useState('')
   const [calendarConnected, setCalendarConnected] = useState(false)
   const [serviceAccountEmail, setServiceAccountEmail] = useState<string | null>(null)
   const [serviceAccountConfigured, setServiceAccountConfigured] = useState(false)
@@ -91,6 +92,7 @@ export default function StaffShiftsPage() {
         setTemplate(next)
       }
       setCalendarId(calendar.connection?.calendar_id ?? '')
+      setBusyCalendarIds(calendar.connection?.busy_calendar_ids.join('\n') ?? '')
       setCalendarConnected(Boolean(calendar.connection))
       setServiceAccountEmail(calendar.service_account.email)
       setServiceAccountConfigured(calendar.service_account.configured)
@@ -161,8 +163,26 @@ export default function StaffShiftsPage() {
     await bookingApi.deleteGoogleCalendar(selectedAccountId, staffId)
     setCalendarConnected(false)
     setCalendarId('')
+    setBusyCalendarIds('')
     setSuccess('Googleカレンダー連携を解除しました。')
     setPendingAction(null)
+  }
+
+  async function saveBusyCalendars() {
+    if (!selectedAccountId || !staffId) return
+    setSavingCalendar(true)
+    setError(null)
+    setSuccess(null)
+    try {
+      const ids = busyCalendarIds.split('\n').map((id) => id.trim()).filter(Boolean)
+      const result = await bookingApi.putGoogleBusyCalendars(selectedAccountId, staffId, ids)
+      setBusyCalendarIds(result.busy_calendar_ids.join('\n'))
+      setSuccess('追加カレンダーを保存しました。すべての予定あり時間を予約枠から除外します。')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSavingCalendar(false)
+    }
   }
 
   async function deleteShift(shiftId: string) {
@@ -262,6 +282,20 @@ export default function StaffShiftsPage() {
                   placeholder="例: example@gmail.com または xxx@group.calendar.google.com"
                 />
                 <span className="mt-1.5 block text-xs text-gray-500">Googleカレンダー → 設定と共有 → カレンダーの統合 → カレンダーID</span>
+              </div>}
+              {calendarConnected && <div className="space-y-2">
+                <InputArea
+                  label="空き時間判定に追加するカレンダーID"
+                  value={busyCalendarIds}
+                  rows={3}
+                  maxLength={10240}
+                  onChange={(event) => setBusyCalendarIds(event.target.value)}
+                  placeholder={'例: sub-calendar@gmail.com\nxxx@group.calendar.google.com'}
+                />
+                <p className="text-xs text-gray-500">1行に1つ入力します。予約は接続中の主カレンダーへ登録され、ここで追加したカレンダーは重複判定だけに使用します。</p>
+                <div className="flex justify-end">
+                  <Button type="button" variant="secondary" loading={savingCalendar} disabled={savingCalendar} onClick={saveBusyCalendars}>追加カレンダーを保存</Button>
+                </div>
               </div>}
               <div className="flex justify-end gap-2">
                 {calendarConnected && <Button type="button" variant="destructive" onClick={() => setPendingAction('disconnect')}>連携解除</Button>}

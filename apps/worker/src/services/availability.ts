@@ -72,6 +72,7 @@ export function computeSlots(input: ComputeSlotsInput): Interval[] {
 // DB layer
 
 const JST_OFFSET_MS = 9 * 60 * 60_000;
+const BOOKING_BUFFER_MS = 30 * 60_000;
 
 function jstDateStr(d: Date): string {
   return new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
@@ -218,7 +219,7 @@ export async function getAvailability(
 
   const bookings = await db
     .prepare(
-      `SELECT staff_id, starts_at, block_ends_at
+      `SELECT staff_id, starts_at, ends_at, block_ends_at
          FROM bookings
         WHERE staff_id IN (${placeholders})
           AND status IN ('requested','confirmed')
@@ -226,7 +227,7 @@ export async function getAvailability(
           AND block_ends_at > ?`,
     )
     .bind(...staffIds, rangeEnd.toISOString(), rangeStart.toISOString())
-    .all<{ staff_id: string; starts_at: string; block_ends_at: string }>();
+    .all<{ staff_id: string; starts_at: string; ends_at: string; block_ends_at: string }>();
 
   const menuForCalc = {
     duration_minutes: menu.override_duration ?? menu.duration_minutes,
@@ -277,8 +278,11 @@ export async function getAvailability(
         .filter((b) => b.staff_id === s.id)
         .filter((b) => jstDateStr(new Date(b.starts_at)) === date)
         .map((b) => ({
-          start: jstHHMM(new Date(b.starts_at)),
-          end: jstHHMM(new Date(b.block_ends_at)),
+          start: jstHHMM(new Date(new Date(b.starts_at).getTime() - BOOKING_BUFFER_MS)),
+          end: jstHHMM(new Date(Math.max(
+            new Date(b.block_ends_at).getTime(),
+            new Date(b.ends_at).getTime() + BOOKING_BUFFER_MS,
+          ))),
         }));
       const googleBusy = googleBusyByStaff.get(s.id);
       if (googleBusy) dayBookings.push(...googleBusyForJstDate(googleBusy, date));

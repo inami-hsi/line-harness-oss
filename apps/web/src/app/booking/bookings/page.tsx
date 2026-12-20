@@ -9,8 +9,10 @@ import { useAccount } from '@/contexts/account-context'
 import {
   getBookingTimeGroup,
   isRecentlyReceived,
+  jstDateTimeLocalToUtc,
   matchesTimeFilter,
   sortBookings,
+  toJstDateTimeLocal,
   type BookingSort,
   type BookingTimeFilter,
   type BookingTimeGroup,
@@ -105,6 +107,9 @@ export default function BookingsPage() {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null)
   const [pendingAction, setPendingAction] = useState<{ id: string; action: 'approve' | 'reject' | 'cancel' | 'no_show' | 'complete' } | null>(null)
   const [deciding, setDeciding] = useState(false)
+  const [rescheduling, setRescheduling] = useState<BookingRequest | null>(null)
+  const [rescheduleAt, setRescheduleAt] = useState('')
+  const [savingSchedule, setSavingSchedule] = useState(false)
 
   const liffId = selectedAccount?.liffId ?? null
   const workerBase = getApiBase() ?? ''
@@ -168,6 +173,29 @@ export default function BookingsPage() {
       alert(`操作に失敗しました: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setDeciding(false)
+    }
+  }
+
+  function openReschedule(booking: BookingRequest) {
+    setRescheduling(booking)
+    setRescheduleAt(toJstDateTimeLocal(booking.starts_at))
+  }
+
+  async function confirmReschedule() {
+    if (!selectedAccountId || !rescheduling || !rescheduleAt) return
+    setSavingSchedule(true)
+    try {
+      await bookingApi.rescheduleRequest(
+        selectedAccountId,
+        rescheduling.id,
+        jstDateTimeLocalToUtc(rescheduleAt),
+      )
+      setRescheduling(null)
+      await load()
+    } catch (e) {
+      alert(`日時変更に失敗しました: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSavingSchedule(false)
     }
   }
 
@@ -373,6 +401,7 @@ export default function BookingsPage() {
               tone="blue"
               items={groupedItems.today}
               onAction={handleDecide}
+              onReschedule={openReschedule}
             />
           )}
           {groupedItems.future.length > 0 && (
@@ -382,6 +411,7 @@ export default function BookingsPage() {
               tone="green"
               items={groupedItems.future}
               onAction={handleDecide}
+              onReschedule={openReschedule}
             />
           )}
           {groupedItems.past.length > 0 && (
@@ -391,6 +421,7 @@ export default function BookingsPage() {
               tone="gray"
               items={groupedItems.past}
               onAction={handleDecide}
+              onReschedule={openReschedule}
               collapsible={timeFilter === 'all'}
             />
           )}
@@ -407,6 +438,27 @@ export default function BookingsPage() {
           <div className="mt-6 flex flex-wrap justify-end gap-2">
             <Button type="button" variant="secondary" disabled={deciding} onClick={() => setPendingAction(null)}>キャンセル</Button>
             <Button type="button" variant={pendingAction?.action === 'approve' || pendingAction?.action === 'complete' ? 'primary' : 'destructive'} loading={deciding} onClick={confirmDecision}>実行する</Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+      <Dialog.Root open={rescheduling !== null} onOpenChange={(open) => { if (!open && !savingSchedule) setRescheduling(null) }}>
+        <Dialog className="p-6">
+          <Dialog.Title className="text-lg font-semibold">予約日時を変更</Dialog.Title>
+          <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
+            Googleカレンダー、リマインド、お客様へのLINE通知も新しい日時へ更新します。
+          </Dialog.Description>
+          <div className="mt-5">
+            <Input
+              label="新しい日時（日本時間）"
+              type="datetime-local"
+              step={1800}
+              value={rescheduleAt}
+              onChange={(e) => setRescheduleAt(e.currentTarget.value)}
+            />
+          </div>
+          <div className="mt-6 flex justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={savingSchedule} onClick={() => setRescheduling(null)}>閉じる</Button>
+            <Button type="button" variant="primary" loading={savingSchedule} disabled={!rescheduleAt} onClick={confirmReschedule}>日時を変更</Button>
           </div>
         </Dialog>
       </Dialog.Root>
@@ -488,6 +540,7 @@ function BookingSection({
   tone,
   items,
   onAction,
+  onReschedule,
   collapsible = false,
 }: {
   title: string
@@ -498,6 +551,7 @@ function BookingSection({
     id: string,
     action: 'approve' | 'reject' | 'cancel' | 'no_show' | 'complete',
   ) => void
+  onReschedule: (booking: BookingRequest) => void
   collapsible?: boolean
 }) {
   const dotColor = {
@@ -519,7 +573,7 @@ function BookingSection({
   const cards = (
     <div className="mt-3 space-y-2">
       {items.map((booking) => (
-        <BookingCard key={booking.id} booking={booking} onAction={onAction} />
+        <BookingCard key={booking.id} booking={booking} onAction={onAction} onReschedule={onReschedule} />
       ))}
     </div>
   )
@@ -547,12 +601,14 @@ function BookingSection({
 function BookingCard({
   booking,
   onAction,
+  onReschedule,
 }: {
   booking: BookingRequest
   onAction: (
     id: string,
     action: 'approve' | 'reject' | 'cancel' | 'no_show' | 'complete',
   ) => void
+  onReschedule: (booking: BookingRequest) => void
 }) {
   const startsAt = new Date(booking.starts_at)
   const recentlyReceived = isRecentlyReceived(booking.requested_at)
@@ -614,6 +670,8 @@ function BookingCard({
           <ActionButtons
             status={booking.status}
             onAction={(action) => onAction(booking.id, action)}
+            onReschedule={() => onReschedule(booking)}
+            canReschedule={startsAt.getTime() > Date.now()}
           />
         </div>
       </div>
@@ -636,9 +694,13 @@ function StatusAndNew({ status, recentlyReceived }: { status: string; recentlyRe
 function ActionButtons({
   status,
   onAction,
+  onReschedule,
+  canReschedule,
 }: {
   status: string
   onAction: (action: 'approve' | 'reject' | 'cancel' | 'no_show' | 'complete') => void
+  onReschedule: () => void
+  canReschedule: boolean
 }) {
   if (status === 'requested') {
     return (
@@ -661,6 +723,11 @@ function ActionButtons({
         >
           拒否
         </Button>
+        {canReschedule && (
+          <Button type="button" onClick={onReschedule} size="sm" variant="secondary" className="flex-1 lg:w-24">
+            日時変更
+          </Button>
+        )}
       </div>
     )
   }
@@ -694,6 +761,11 @@ function ActionButtons({
         >
           取消
         </Button>
+        {canReschedule && (
+          <Button type="button" onClick={onReschedule} size="xs" variant="secondary" className="flex-1">
+            日時変更
+          </Button>
+        )}
       </div>
     )
   }

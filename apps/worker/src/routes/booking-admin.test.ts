@@ -14,7 +14,10 @@ const availabilityMocks = {
 vi.mock('../services/availability.js', () => availabilityMocks);
 
 const notifierMocks = { sendBookingNotification: vi.fn() };
-vi.mock('../services/booking-notifier.js', () => notifierMocks);
+vi.mock('../services/booking-notifier.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../services/booking-notifier.js')>(),
+  ...notifierMocks,
+}));
 
 const { default: booking } = await import('./booking.js');
 
@@ -320,5 +323,109 @@ describe('jstDayWindowUtc', () => {
     const { jstDayWindowUtc } = await import('./booking.js');
     expect(jstDayWindowUtc('2026-09-10').startUtc).toBe('2026-09-09T15:00:00.000Z');
     expect(jstDayWindowUtc('2026-11-09').startUtc).toBe('2026-11-08T15:00:00.000Z');
+  });
+});
+
+describe('PATCH /api/booking/admin/requests/:id cancel', () => {
+  test('cancels retryable reminders and sends a LINE cancellation notice', async () => {
+    notifierMocks.sendBookingNotification.mockClear();
+    const db = scriptedDb([
+      ['SELECT id, status, starts_at FROM bookings', {
+        first: { id: 'b1', status: 'confirmed', starts_at: '2026-12-10T05:00:00.000Z' },
+      }],
+      ['UPDATE bookings SET status', { run: { meta: { changes: 1 } } }],
+      ['UPDATE booking_reminders SET status', { run: { meta: { changes: 2 } } }],
+      ['SELECT b.starts_at', {
+        first: {
+          starts_at: '2026-12-10T05:00:00.000Z',
+          menu_name: '個別相談',
+          staff_name: '担当者',
+          channel_access_token: 'token',
+          line_user_id: 'U123',
+        },
+      }],
+    ]);
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => pending.push(promise),
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext;
+    const { app, env } = makeApp(db);
+
+    const res = await app.request(
+      '/api/booking/admin/requests/b1?account_id=acc1',
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      },
+      env,
+      ctx,
+    );
+    await Promise.all(pending);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'cancelled' });
+    expect(db.calls.find((call) => call.sql.includes('UPDATE booking_reminders'))?.sql)
+      .toContain("status IN ('pending','failed')");
+    expect(notifierMocks.sendBookingNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'cancelled', toLineUserId: 'U123' }),
+    );
+  });
+});
+
+describe('booking notification templates', () => {
+  test('GET merges saved templates with defaults', async () => {
+    const db = scriptedDb([
+      ['SELECT value FROM account_settings', {
+        first: { value: JSON.stringify({ approved: '確定: {予約日時}' }) },
+      }],
+    ]);
+    const { app, env } = makeApp(db);
+    const res = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {},
+      env,
+    );
+    const body = await res.json() as { templates: Record<string, string>; customized: string[] };
+    expect(res.status).toBe(200);
+    expect(body.templates.approved).toBe('確定: {予約日時}');
+    expect(body.templates.cancelled).toContain('予約がキャンセルされました');
+    expect(body.customized).toEqual(['approved']);
+  });
+
+  test('PUT validates variables and saves only customized values', async () => {
+    const db = scriptedDb([
+      ['INSERT INTO account_settings', { run: { meta: { changes: 1 } } }],
+    ]);
+    const { app, env } = makeApp(db);
+    const res = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: { cancelled: '{予約者名}様、キャンセルしました。' } }),
+      },
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(db.calls.find((call) => call.sql.includes('INSERT INTO account_settings'))?.params)
+      .toContain(JSON.stringify({ cancelled: '{予約者名}様、キャンセルしました。' }));
+
+    const invalid = await app.request(
+      '/api/booking/admin/notification-templates?account_id=acc1',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templates: { approved: '{不明}です' } }),
+      },
+      env,
+    );
+    expect(invalid.status).toBe(422);
+    expect(await invalid.json()).toEqual({
+      error: 'unknown_template_variable',
+      kind: 'approved',
+      variables: ['{不明}'],
+    });
   });
 });

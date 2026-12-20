@@ -1778,10 +1778,26 @@ export interface BookingAvailabilityRule {
 export interface BookingGoogleCalendarConnection {
   id: string;
   calendar_id: string;
+  busy_calendar_ids: string[];
   auth_type: string;
   is_active: number;
   last_verified_at: string | null;
   last_error: string | null;
+}
+
+export type BookingNotificationTemplateKind =
+  | 'requested'
+  | 'approved'
+  | 'rescheduled'
+  | 'cancelled'
+  | 'day_before'
+  | 'hours_before';
+
+export type BookingNotificationTemplates = Record<BookingNotificationTemplateKind, string>;
+
+export interface BookingNotificationTemplateResponse {
+  templates: BookingNotificationTemplates;
+  customized: BookingNotificationTemplateKind[];
 }
 
 function withAccount(path: string, accountId: string): string {
@@ -1789,6 +1805,18 @@ function withAccount(path: string, accountId: string): string {
 }
 
 export const bookingApi = {
+  getNotificationTemplates: (accountId: string) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+    ),
+  putNotificationTemplates: (
+    accountId: string,
+    templates: BookingNotificationTemplates,
+  ) =>
+    fetchApi<BookingNotificationTemplateResponse>(
+      withAccount('/api/booking/admin/notification-templates', accountId),
+      { method: 'PUT', body: JSON.stringify({ templates }) },
+    ),
   // Menus
   listMenus: (accountId: string) =>
     fetchApi<{ menus: BookingMenu[] }>(withAccount('/api/booking/admin/menus', accountId)),
@@ -1903,6 +1931,11 @@ export const bookingApi = {
       withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
       { method: 'PUT', body: JSON.stringify({ calendar_id: calendarId }) },
     ),
+  putGoogleBusyCalendars: (accountId: string, staffId: string, busyCalendarIds: string[]) =>
+    fetchApi<{ ok: true; busy_calendar_ids: string[]; last_verified_at: string }>(
+      withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
+      { method: 'PUT', body: JSON.stringify({ busy_calendar_ids: busyCalendarIds }) },
+    ),
   deleteGoogleCalendar: (accountId: string, staffId: string) =>
     fetchApi<{ ok: true }>(
       withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId),
@@ -1921,6 +1954,11 @@ export const bookingApi = {
     fetchApi<{ status: string }>(
       withAccount(`/api/booking/admin/requests/${id}`, accountId),
       { method: 'PATCH', body: JSON.stringify({ action }) },
+    ),
+  rescheduleRequest: (accountId: string, id: string, startsAt: string) =>
+    fetchApi<{ status: string; starts_at: string; ends_at: string }>(
+      withAccount(`/api/booking/admin/requests/${id}/schedule`, accountId),
+      { method: 'PATCH', body: JSON.stringify({ starts_at: startsAt }) },
     ),
   pendingCount: (accountId: string) =>
     fetchApi<{ count: number }>(withAccount('/api/booking/admin/pending-count', accountId)),

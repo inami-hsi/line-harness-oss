@@ -492,6 +492,7 @@ CREATE TABLE IF NOT EXISTS friends (
 CREATE TABLE IF NOT EXISTS google_calendar_connections (
   id            TEXT PRIMARY KEY,
   calendar_id   TEXT NOT NULL,
+  busy_calendar_ids_json TEXT NOT NULL DEFAULT '[]',
   line_account_id TEXT,
   staff_id      TEXT,
   access_token  TEXT,
