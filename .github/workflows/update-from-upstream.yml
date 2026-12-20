@@ -13,59 +13,242 @@ jobs:
   update:
     if: github.repository != 'Shudesu/line-harness-oss'
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Configure git
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # ここで止まると「毎日静かに失敗し続ける」状態に戻るので、
+      # 以降のステップは失敗ではなく PR か summary で結果を見せる。
+      - name: Decide whether to run
+        id: decide
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Fetch upstream
-        run: |
+          # 未マージの更新 PR が残っているうちに新しく作ると PR が毎日増える。
+          open_prs=$(gh pr list --state open --json headRefName \
+            --jq '[.[] | select(.headRefName | startswith("upstream/update-"))] | length')
+          if [ "$open_prs" != "0" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "reason=未マージの更新 PR が ${open_prs} 件あるためスキップしました。" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           git remote add upstream https://github.com/Shudesu/line-harness-oss.git
           git fetch upstream main
 
-      - name: Detect upstream changes
-        id: detect
-        run: |
           if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "reason=upstream/main に新しい変更はありません。" >> "$GITHUB_OUTPUT"
           else
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=upstream/main の変更を取り込みます。" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create update branch
-        if: steps.detect.outputs.has_changes == 'true'
-        id: branch
+      - name: Merge upstream/main
+        id: merge
+        if: steps.decide.outputs.run == 'true'
         run: |
+          set -euo pipefail
+
           branch="upstream/update-$(date -u +%Y%m%d-%H%M%S)"
           git switch -c "$branch"
-          echo "name=$branch" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
-      - name: Merge upstream/main
-        if: steps.detect.outputs.has_changes == 'true'
-        run: |
-          git merge --no-edit upstream/main
+          # コンフリクトしても止めない。生成物を作り直したうえで、
+          # 残りはマーカーごと Draft PR にして人に見せる。
+          git merge --no-edit --no-ff --no-commit upstream/main || true
 
-      - name: Push update branch
-        if: steps.detect.outputs.has_changes == 'true'
-        run: |
-          git push origin "${{ steps.branch.outputs.name }}"
+          # 引数を渡さなければ全件、渡せばそのパスに絞る。
+          unmerged() { git diff --name-only --diff-filter=U -- "$@"; }
+
+          # 生成物は中身をマージしても意味がないので upstream 側で上書きし、後で作り直す。
+          for f in pnpm-lock.yaml packages/db/bootstrap.sql packages/db/bootstrap-meta.json; do
+            if unmerged "$f" | grep -q .; then
+              git checkout --theirs -- "$f"
+              git add -- "$f"
+              echo "::notice::$f は後で再生成するため upstream 側で上書きしました。"
+            fi
+          done
+
+          # ここから先で失敗しても Draft PR までは必ず作る。黙って落ちる状態に戻さない。
+          installed=false
+          if unmerged | grep -qE '(^|/)package\.json$'; then
+            # マーカーが残った package.json は JSON として壊れており pnpm が読めない。
+            echo "::warning::package.json にコンフリクトが残っているため pnpm install を見送りました。"
+          elif pnpm install --no-frozen-lockfile; then
+            # --frozen-lockfile を外すと、マージ後の package.json に合わせて lockfile を
+            # 更新しつつ node_modules も入る。CI は --frozen-lockfile で入れるので必ず揃える。
+            # generate-bootstrap は better-sqlite3 を使うため node_modules の実体が要る。
+            git add -- pnpm-lock.yaml
+            installed=true
+          else
+            echo "::warning::pnpm install に失敗したため pnpm-lock.yaml の再生成を見送りました。"
+          fi
+
+          # core-safety-ci の generate-bootstrap --check を通すため migrations と必ず揃える。
+          if [ "$installed" != 'true' ]; then
+            echo "::warning::node_modules が無いため bootstrap の再生成を見送りました。"
+          elif unmerged packages/db/migrations | grep -q .; then
+            echo "::warning::packages/db/migrations にコンフリクトが残っているため bootstrap の再生成を見送りました。"
+          elif node packages/db/scripts/generate-bootstrap.mjs; then
+            git add -- packages/db/bootstrap.sql packages/db/bootstrap-meta.json
+          else
+            echo "::warning::bootstrap の再生成に失敗しました。"
+          fi
+
+          conflicts="$(unmerged)"
+          {
+            echo "conflicts<<CONFLICTS_EOF"
+            echo "$conflicts"
+            echo "CONFLICTS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          # git の自動マージは、両側が同じキーのブロックを別の位置に足すと両方残す。
+          # JSON としては後勝ちなので片方が黙って無視され、CI も素通りする。
+          # 実際に root package.json の "pnpm" が二重になった事故があるので必ず見る。
+          # コンフリクトが残っているときは JSON が壊れていて当然なので省く。
+          # 検査が動かなかった場合も黙って成功にせず、そのまま PR に出す。
+          dupes=''
+          if [ -z "$conflicts" ]; then
+            if ! checked=$(git ls-files '*.json' \
+              | node scripts/check-json-duplicate-keys.mjs 2>&1); then
+              dupes="$checked"
+              echo "::warning::JSON の重複キー検査が問題を報告しました。片方が無視されたまま CI は通ります。"
+            fi
+          fi
+          {
+            echo "dupes<<DUPES_EOF"
+            echo "$dupes"
+            echo "DUPES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$conflicts" ]; then
+            # マーカーごとコミットする。Draft PR で見せるのが目的で、マージさせない。
+            git add -A
+            git commit --no-verify -m "chore: merge upstream/main (conflicts unresolved)" \
+              -m "$(printf 'Conflicted files:\n%s\n' "$conflicts")"
+            echo "has_conflicts=true" >> "$GITHUB_OUTPUT"
+          else
+            git commit --no-verify --no-edit
+            echo "has_conflicts=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          git push origin "$branch"
 
       - name: Open pull request
-        if: steps.detect.outputs.has_changes == 'true'
+        id: pr
+        if: steps.decide.outputs.run == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          DUPES: ${{ steps.merge.outputs.dupes }}
         run: |
-          gh pr create \
-            --base main \
-            --head "${{ steps.branch.outputs.name }}" \
-            --title "chore: update from upstream" \
-            --body "This PR imports the latest Shudesu/line-harness-oss main into this fork.\n\nMerge this PR to receive upstream fixes and features, then let the existing Cloudflare deploy workflows update your environment."
+          set -euo pipefail
 
-      - name: No upstream changes
-        if: steps.detect.outputs.has_changes == 'false'
-        run: echo "Fork is already up to date with upstream/main."
+          {
+            echo "upstream [Shudesu/line-harness-oss](https://github.com/Shudesu/line-harness-oss) の main をこの fork に取り込む PR です。"
+            echo
+
+            if [ "${{ steps.merge.outputs.has_conflicts }}" = "true" ]; then
+              echo "## ⚠️ コンフリクトが未解決です"
+              echo
+              echo "このブランチには **コンフリクトマーカーがそのまま入っています**。絶対にこのままマージしないでください。"
+              echo
+              echo "以下のファイルを手で解決してください:"
+              echo
+              echo '```'
+              echo "$CONFLICTS"
+              echo '```'
+              echo
+              echo "### 手元で解決する"
+              echo
+              echo '```bash'
+              echo "git fetch origin && git switch $BRANCH"
+              echo "# マーカーを消して解決したら"
+              echo "pnpm install"
+              echo "pnpm -r build && pnpm --filter worker test"
+              echo "git add -A && git commit && git push"
+              echo '```'
+              echo
+              echo "### 常連ファイルの解決方針"
+              echo
+              echo "| ファイル | 方針 |"
+              echo "|---|---|"
+              echo "| \`apps/worker/wrangler.toml\` | 本番の \`name\` / \`account_id\` / \`database_id\` はこちら側を維持し、upstream が足した \`compatibility_flags\` などの設定だけ取り込む |"
+              echo "| \`pnpm-lock.yaml\` | 中身を読まず \`pnpm install\` で作り直す（このワークフローが自動で行うが、package.json が未解決のときは見送る） |"
+              echo "| \`packages/db/bootstrap.sql\` / \`bootstrap-meta.json\` | 生成物。\`node packages/db/scripts/generate-bootstrap.mjs\` で作り直す |"
+              echo "| \`packages/mcp-server/package.json\` | 依存のバージョンが高い方を採る |"
+              echo "| テストファイル | 双方が末尾に \`describe\` を足しただけのことが多い。その場合は両方残す |"
+            else
+              echo "## コンフリクトなしで取り込めました"
+              echo
+              echo "生成物（\`pnpm-lock.yaml\` / \`packages/db/bootstrap.sql\` / \`bootstrap-meta.json\`）は"
+              echo "マージ後の内容に合わせて再生成済みです。"
+            fi
+
+            if [ -n "$DUPES" ]; then
+              echo
+              echo "## ⚠️ JSON のキーが重複している可能性があります"
+              echo
+              echo "git の自動マージは、両側が同じキーのブロックを別の位置に足すと両方残します。"
+              echo "JSON としては**後勝ち**になるため、片方の設定が黙って無視されたまま CI も通ります。"
+              echo
+              echo '```'
+              echo "$DUPES"
+              echo '```'
+            fi
+
+            echo
+            echo "## マージすると本番に起きること"
+            echo
+            echo "\`main\` に入ると \`deploy-cloudflare-worker.yml\` が発火し、"
+            echo "**本番 D1 に未適用のマイグレーションを適用してから** Worker をデプロイします。"
+            echo "マージ前に \`packages/db/migrations/\` の差分を必ず確認してください。"
+            echo
+            echo "## CI について"
+            echo
+            echo "この PR は \`GITHUB_TOKEN\` が作ったため、GitHub の仕様で \`pull_request\` の CI が自動実行されません。"
+            echo "**一度 Close して Reopen する**と、人の操作として CI が走ります。"
+          } > body.md
+
+          if [ "${{ steps.merge.outputs.has_conflicts }}" = "true" ]; then
+            gh pr create --draft --base main --head "$BRANCH" \
+              --title "chore: update from upstream (要手動解決)" --body-file body.md
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore: update from upstream" --body-file body.md
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Update from upstream"
+            echo
+            if [ "${{ steps.decide.outputs.run }}" != "true" ]; then
+              echo "${{ steps.decide.outputs.reason }}"
+            elif [ "${{ steps.merge.outputs.has_conflicts }}" = "true" ]; then
+              echo "⚠️ コンフリクトが残ったまま Draft PR を作成しました。手動解決が必要です。"
+              echo
+              echo '```'
+              echo "${{ steps.merge.outputs.conflicts }}"
+              echo '```'
+            elif [ "${{ steps.merge.outputs.branch }}" != "" ]; then
+              echo "コンフリクトなしで PR を作成しました: \`${{ steps.merge.outputs.branch }}\`"
+            else
+              echo "マージ処理が途中で失敗しました。ジョブのログを確認してください。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
