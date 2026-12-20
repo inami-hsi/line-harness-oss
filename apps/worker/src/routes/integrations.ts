@@ -7,7 +7,7 @@
  * (POST /api/friends/:id/mileage/adjust) instead of a parallel points system here.
  */
 
-import { Hono } from 'hono';
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import {
   getFriendsByTag,
   getTags,
@@ -19,7 +19,7 @@ import {
 import { LineClient } from '@line-crm/line-sdk';
 import type { Env } from '../index.js';
 
-const integrations = new Hono<Env>();
+const integrations = createAuthorizedRouter<Env>();
 
 async function ensureTag(db: D1Database, name: string, color: string): Promise<string> {
   const tags = await getTags(db);

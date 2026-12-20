@@ -9,6 +9,7 @@
 
 import type { Context, Next } from 'hono';
 import type { Env } from '../index.js';
+import { safeDecode } from '../utils/safe-decode.js';
 
 // ---------------------------------------------------------------------------
 // Core rate-limit logic
@@ -16,6 +17,12 @@ import type { Env } from '../index.js';
 
 interface RateLimitEntry {
   timestamps: number[];
+  /**
+   * Longest window this bucket has been checked with. Buckets share one store
+   * but not one window (1 minute for the API, 1 hour for magic links), so the
+   * periodic prune must keep each bucket's own history.
+   */
+  windowMs: number;
 }
 
 const store = new Map<string, RateLimitEntry>();
@@ -23,12 +30,12 @@ const store = new Map<string, RateLimitEntry>();
 const PRUNE_INTERVAL = 60_000;
 let lastPrune = Date.now();
 
-function prune(windowMs: number): void {
+function prune(): void {
   const now = Date.now();
   if (now - lastPrune < PRUNE_INTERVAL) return;
   lastPrune = now;
-  const cutoff = now - windowMs;
   for (const [key, entry] of store) {
+    const cutoff = now - entry.windowMs;
     entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
     if (entry.timestamps.length === 0) store.delete(key);
   }
@@ -38,12 +45,14 @@ function check(key: string, max: number, windowMs: number): { ok: boolean; remai
   const now = Date.now();
   const cutoff = now - windowMs;
 
-  prune(windowMs);
+  prune();
 
   let entry = store.get(key);
   if (!entry) {
-    entry = { timestamps: [] };
+    entry = { timestamps: [], windowMs };
     store.set(key, entry);
+  } else if (windowMs > entry.windowMs) {
+    entry.windowMs = windowMs;
   }
 
   entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
@@ -124,8 +133,20 @@ const IP_CEILING_WINDOW = 60_000; // 1 min
 export async function rateLimitMiddleware(c: Context<Env>, next: Next): Promise<Response | void> {
   const path = new URL(c.req.url).pathname;
 
-  // Skip rate limiting for docs / static assets
-  if (path === '/docs' || path === '/openapi.json' || path.startsWith('/r/')) {
+  // /images/incoming-* は認証付きの旧受信画像URL（auth.ts の legacyIncoming）。
+  // 公開画像ではないので、キーの総当たりを防ぐため共通の回数制限に残す。
+  const isPublicImageRead =
+    (c.req.method === 'GET' || c.req.method === 'HEAD') &&
+    path.startsWith('/images/') &&
+    !safeDecode(path).startsWith('/images/incoming-');
+
+  // Skip rate limiting for docs / public static assets
+  if (
+    path === '/docs' ||
+    path === '/openapi.json' ||
+    path.startsWith('/r/') ||
+    isPublicImageRead
+  ) {
     return next();
   }
 
@@ -178,3 +199,21 @@ export async function rateLimitMiddleware(c: Context<Env>, next: Next): Promise<
 
   c.header('X-RateLimit-Remaining', String(result.remaining));
 }
+
+/** Best-effort per-isolate burst limit; not a global quota. */
+export function staffBurstLimit(namespace:string,max:number) {
+ return async(c:Context<Env>,next:Next)=>{
+  const staff=c.get('staff');if(!staff)return c.json({error:'Unauthorized'},401);
+  const verdict=check(namespace+':'+new URL(c.req.url).origin+':'+staff.id,max,60_000);
+  if(!verdict.ok){c.header('Retry-After',String(verdict.retryAfter));return c.json({error:'Too many requests'},429);}return next();
+ };
+}
+
+export function publicBurstLimit(namespace:string,max:number,windowMs=60_000) {
+ return async(c:Context<Env>,next:Next)=>{
+  const verdict=check(namespace+':'+new URL(c.req.url).origin+':'+getClientIp(c),max,windowMs);
+  if(!verdict.ok){c.header('Retry-After',String(verdict.retryAfter));return c.json({error:'Too many requests'},429);}return next();
+ };
+}
+
+export function checkNamedBurst(key:string,max:number,windowMs:number):boolean {return check(key,max,windowMs).ok;}

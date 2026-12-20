@@ -1,3 +1,14 @@
+import { xGates } from './routes/x-gates.js';
+import { inboundEvents } from './routes/inbound-events.js';
+import { setupCheck } from './routes/setup-check.js';
+import adminMagicLink from './routes/admin-magic-link.js';
+import adminPasskeys from './routes/admin-passkeys.js';
+import adminExtensions from './routes/admin-extensions.js';
+import adminAccess from './routes/admin-access.js';
+import machineKeys from './routes/machine-keys.js';
+import { createAuthorizedRouter } from './middleware/authorized-router.js';
+import { runWithOutboundConfig } from './lib/outbound-url.js';
+import { renderLineMobileLanding, renderLineQrLanding, renderLineHelp } from './lib/line-landing.js';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import {
@@ -17,6 +28,7 @@ import { authMiddleware } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
+import { friendScheduledMessages } from './routes/friend-scheduled-messages.js';
 import { tags } from './routes/tags.js';
 import { scenarios } from './routes/scenarios.js';
 import { broadcasts } from './routes/broadcasts.js';
@@ -97,7 +109,29 @@ export type Env = {
     LINE_CHANNEL_SECRET: string;
     LINE_CHANNEL_ACCESS_TOKEN: string;
     API_KEY: string;
+    ACCESS_REQUIRED?: string;
+    ACCESS_TEAM_DOMAIN?: string;
+    ACCESS_AUD?: string;
+    MEET_CALLBACK_SECRET?: string;
+    STRIPE_WEBHOOK_SECRET?: string;
     LEGACY_API_KEY?: string;
+    STAFF_ROLE_POLICY?: 'strict' | 'legacy';
+    OUTBOUND_URL_POLICY?: 'warn' | 'enforce' | 'off';
+    OUTBOUND_ALLOWED_PORTS?: string;
+    OUTBOUND_ALLOWED_HOSTS?: string;
+    ADMIN_LEGACY_SESSION_COOKIE?: 'accept' | 'reject';
+    SECURITY_MIGRATION_STAGE?: string;
+    ADMIN_SESSION_TTL_SECONDS?: string;
+    MAGIC_LINK_EMAIL_PROVIDER?: string;
+    MAGIC_LINK_FROM?: string;
+    RESEND_API_KEY?: string;
+    MAGIC_LINK_EMAIL?: SendEmail;
+    WEBAUTHN_RP_ID?: string;
+    WEBAUTHN_ENABLED?: string;
+    ADMIN_EXTENSIONS?: string;
+    ADMIN_EXTENSION_SECRETS?: string;
+    API_KEY_LOGIN_MODE?: string;
+    ACCESS_OWNER_EMAILS?: string;
     LIFF_URL: string;
     LINE_CHANNEL_ID: string;
     LINE_LOGIN_CHANNEL_ID: string;
@@ -112,15 +146,21 @@ export type Env = {
     // feature is entirely absent unless an operator opts in. ≥32 chars, shared
     // with the token issuer. See routes/admin-sso.ts and docs/ADMIN-AUTH.md.
     ADMIN_SSO_SECRET?: string;
+    X_GATE_TURNSTILE_SITE_KEY?: string;
+    X_GATE_TURNSTILE_SECRET_KEY?: string;
+    X_GATE_TURNSTILE_HOSTNAMES?: string;
+    X_HARNESS_GATE_SECRET?: string;
+    X_HARNESS_CONNECTION_ID?: string;
     X_HARNESS_URL?: string;  // Optional: X Harness API URL for account linking
+    IG_LINK_TOKEN_SECRET?: string; // Optional dedicated spec 08 HMAC secret
+    IG_LINK_TOKEN_POLICY?: 'off' | 'prefer' | 'require';
     IG_HARNESS_URL?: string;  // Optional: IG Harness API URL for cross-platform linking
     IG_HARNESS_LINK_SECRET?: string;  // Shared secret for IG Harness link-line webhook
     // Phase 5 self-update — consumed by /admin/update/*. Defaults live in
-    // wrangler.toml [vars]; secrets (CF_API_TOKEN, ADMIN_API_KEY) come from
+    // wrangler.toml [vars]; secret (CF_API_TOKEN) come from
     // `wrangler secret put`. All are optional at the type level so the rest
     // of the worker still type-checks in test environments that don't set
     // them; the /admin/update/* route guards on their presence at runtime.
-    ADMIN_API_KEY?: string;
     CF_API_TOKEN?: string;
     CF_ACCOUNT_ID?: string;
     WORKER_NAME?: string;
@@ -158,11 +198,13 @@ export type Env = {
     TENANT_SCHEDULER: DurableObjectNamespace<TenantScheduler>;
   };
   Variables: {
-    staff: { id: string; name: string; role: 'owner' | 'admin' | 'staff' };
+    principal?: import('./middleware/scopes.js').MachinePrincipal;
+    staff: import('./middleware/auth.js').AuthenticatedStaff;
   };
 };
 
-const app = new Hono<Env>();
+const app = createAuthorizedRouter<Env>();
+app.use('*', (c, next) => runWithOutboundConfig(c.env, next, new URL(c.req.url).origin));
 
 // Private Workers Cache pilot: only responses that deliberately declare a
 // public Cache-Control policy may enter the cache. This wrapper runs after all
@@ -205,6 +247,7 @@ app.use('*', authMiddleware);
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);
 app.route('/', friends);
+app.route('/', friendScheduledMessages);
 app.route('/', tags);
 app.route('/', scenarios);
 app.route('/', broadcasts);
@@ -235,6 +278,14 @@ app.route('/', conversations);
 app.route('/', stripe);
 app.route('/', integrations);
 app.route('/', health);
+app.route('/', xGates);
+app.route('/', machineKeys);
+app.route('/', setupCheck);
+app.route('/', inboundEvents);
+app.route('/', adminAccess);
+app.route('/', adminPasskeys);
+app.route('/', adminMagicLink);
+app.route('/', adminExtensions);
 app.route('/', automations);
 app.route('/', richMenus);
 app.route('/', trackedLinks);
@@ -265,10 +316,10 @@ app.route('/', lineProxy);
 // /admin/ but intentionally unauthenticated: the dashboard fetches /admin/version
 // before login to render the upgrade banner, and the returned hashes are
 // derivable from the deployed bundle. /admin/update/* (Task 18) layers
-// ADMIN_API_KEY middleware on subpaths.
+// owner-session middleware on subpaths.
 app.route('/admin', adminVersion);
-// Phase 5 Task 18 — self-update endpoints guarded by x-admin-api-key.
-// authMiddleware skips non-/api/ paths so this router owns its own auth gate.
+// Phase 5 Task 18 — self-update endpoints guarded by owner sessions.
+// Shared middleware validates the cookie and CSRF; the router requires owner.
 app.route('/admin/update', adminUpdate);
 // External SSO — establishes the admin session from a signed, single-use token.
 // Inert (404) unless ADMIN_SSO_SECRET is configured. authMiddleware skips
@@ -297,8 +348,11 @@ app.get('/api/qr', async (c) => {
 // Desktop: QR code encodes LIFF URL.
 // Stuck users opt into /r/:ref/help for Safari escape instructions.
 app.get('/r/:ref', async (c) => {
+  const xGateCampaign=c.env.X_HARNESS_GATE_SECRET&&c.env.X_HARNESS_CONNECTION_ID
+    ? await c.env.DB.prepare('SELECT gate_id,line_account_id FROM x_gate_campaigns WHERE tracked_link_id=? AND is_active=1').bind(c.req.param('ref')).first<{gate_id:string;line_account_id:string}>()
+    : null;
   const ref = c.req.param('ref');
-  const formId = c.req.query('form') || '';
+  const formId = xGateCampaign ? '' : c.req.query('form') || '';
 
   // Resolve LIFF URL — priority:
   //   0. URL query ?account= (explicit single-account pin — admin-issued
@@ -316,7 +370,8 @@ app.get('/r/:ref', async (c) => {
   // account without liff_id falls through to the normal resolution chain.
   const accountParam = c.req.query('account') || '';
   let accountResolved = false;
-  if (accountParam) {
+  if(xGateCampaign){const account=await getLineAccountById(c.env.DB,xGateCampaign.line_account_id);if(!account?.liff_id)return c.html(loginUnconfiguredPage(),503);liffUrl=`https://liff.line.me/${account.liff_id}`;accountResolved=true;}
+  if (accountParam && !xGateCampaign) {
     const account = await getLineAccountByChannelId(c.env.DB, accountParam);
     if (account?.liff_id) {
       liffUrl = `https://liff.line.me/${account.liff_id}`;
@@ -397,11 +452,13 @@ app.get('/r/:ref', async (c) => {
   if (ref) liffParams.set('ref', ref);
   if (formId) liffParams.set('form', formId);
   // Parity with /auth/line's qrParams — keeps the account hint on the LIFF URL.
-  if (accountParam) liffParams.set('account', accountParam);
-  const gate = c.req.query('gate');
+  if (accountParam && !xGateCampaign) liffParams.set('account', accountParam);
+  const gate = xGateCampaign?.gate_id ?? c.req.query('gate');
   if (gate) liffParams.set('gate', gate);
   const xh = c.req.query('xh');
   if (xh) liffParams.set('xh', xh);
+  const igt = c.req.query('igt');
+  if (igt !== undefined) liffParams.set('igt', igt);
   const ig = c.req.query('ig');
   if (ig) liffParams.set('ig', ig);
   const iga = c.req.query('iga');
@@ -414,8 +471,8 @@ app.get('/r/:ref', async (c) => {
   // friend-add gate (initSalonBooking, initEventBooking); page=book/form
   // would bypass that gate and bypass ref-based attribution, so they are
   // intentionally excluded until those initializers are unified.
-  const PAGE_PASSTHROUGH_ALLOWED = new Set(['salon-book', 'event', 'event-me', 'webinar']);
-  const page = c.req.query('page');
+  const PAGE_PASSTHROUGH_ALLOWED = new Set(['salon-book', 'event', 'event-me', 'webinar','xgate']);
+  const page = xGateCampaign ? 'xgate' : c.req.query('page');
   if (page && PAGE_PASSTHROUGH_ALLOWED.has(page)) liffParams.set('page', page);
   const id = c.req.query('id');
   if (id) liffParams.set('id', id);
@@ -441,104 +498,11 @@ app.get('/r/:ref', async (c) => {
 
   const ua = (c.req.header('user-agent') || '').toLowerCase();
   const isMobile = /iphone|ipad|android|mobile/.test(ua);
-  const isIOS = /iphone|ipad|ipod/.test(ua);
-  const isAndroid = /android/.test(ua);
-
   if (isMobile) {
-    // OS-aware mobile UI. Per-browser detection (X / IG / FB) intentionally avoided —
-    // we only branch on iOS vs Android because the recovery primitives differ:
-    //   iOS: long-press the link → iOS context menu shows "LINEで開く" even inside
-    //        WKWebView in-app browsers that block tap-driven Universal Links.
-    //   Android: intent:// URL launches LINE directly via Android's intent system,
-    //        which works even when in-app browsers swallow https links.
-    // The same liff.line.me URL still drives Universal Link on the iOS button —
-    // long-press is a recovery hint, not a replacement.
-
-    // Build Android intent URL — strips the https:// prefix and appends the intent
-    // metadata so Chrome / in-app browsers hand off to the LINE app package.
-    // L-Step uses the same shape: jp.naver.line.android with browsable category.
-    // S.browser_fallback_url makes Chrome fall back to plain HTTPS when LINE
-    // isn't installed or the WebView refuses the intent, so Android users
-    // never hit a dead end (they at least land on liff.line.me web).
-    const liffPath = liffTarget.replace(/^https:\/\//, '');
-    const intentFallback = encodeURIComponent(liffTarget);
-    const androidIntent = `intent://${liffPath}#Intent;scheme=https;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;package=jp.naver.line.android;S.browser_fallback_url=${intentFallback};end`;
-    const buttonHref = isAndroid ? androidIntent : liffTarget;
-    // iOS shows long-press hint; Android relies on intent URL alone (long-press
-    // on Android opens "Open with…" which is noisier than the intent route).
-    const longPressHint = isIOS
-      ? '<p class="hint">※開かない場合はボタンを<strong>長押し</strong>して「LINEで開く」を選択</p>'
-      : '';
-
-    return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LINE で開く</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh}
-.card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);text-align:center;max-width:360px;width:90%;padding:40px 28px 32px;border:1px solid rgba(0,0,0,0.04)}
-.line-icon{width:48px;height:48px;margin:0 auto 20px}
-.line-icon svg{width:48px;height:48px}
-.msg{font-size:15px;color:#444;font-weight:500;margin-bottom:28px;line-height:1.6}
-.btn{display:block;width:100%;padding:16px;border:none;border-radius:12px;font-size:16px;font-weight:700;text-decoration:none;text-align:center;color:#fff;background:#06C755;box-shadow:0 2px 12px rgba(6,199,85,0.2);transition:all .15s}
-.btn:active{transform:scale(0.98);opacity:.9}
-.hint{font-size:11px;color:#888;margin-top:10px;line-height:1.6}
-.hint strong{color:#06C755;font-weight:700}
-.help{font-size:12px;color:#999;margin-top:18px;line-height:1.5}
-.help a{color:#999;text-decoration:underline}
-</style>
-</head>
-<body>
-<div class="card">
-<div class="line-icon">
-<svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#06C755"/><path d="M24 12C17.37 12 12 16.58 12 22.2c0 3.54 2.35 6.65 5.86 8.47-.2.74-.76 2.75-.87 3.17-.14.55.2.54.42.39.18-.12 2.84-1.88 4-2.65.84.13 1.7.22 2.59.22 6.63 0 12-4.58 12-10.2S30.63 12 24 12z" fill="#fff"/></svg>
-</div>
-<p class="msg">友達追加して始める</p>
-<a href="${buttonHref}" class="btn">LINEで開く</a>
-${longPressHint}
-<p class="help">うまく開けない方は <a href="${helpUrl}">こちら</a></p>
-</div>
-</body>
-</html>`);
+    return c.html(renderLineMobileLanding(ua, liffTarget, helpUrl));
   }
 
-  // PC: show QR code page — QR encodes LIFF URL directly
-  return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LINE で開く</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh}
-.card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);text-align:center;max-width:480px;width:90%;padding:48px;border:1px solid rgba(0,0,0,0.04)}
-.line-icon{width:48px;height:48px;margin:0 auto 20px}
-.line-icon svg{width:48px;height:48px}
-.msg{font-size:15px;color:#444;font-weight:500;margin-bottom:32px;line-height:1.6}
-.qr{background:#f9f9f9;border-radius:16px;padding:24px;display:inline-block;margin-bottom:24px;border:1px solid rgba(0,0,0,0.04)}
-.qr img{display:block;width:240px;height:240px}
-.hint{font-size:13px;color:#999;line-height:1.6}
-.footer{font-size:11px;color:#bbb;margin-top:24px;line-height:1.5}
-</style>
-</head>
-<body>
-<div class="card">
-<div class="line-icon">
-<svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#06C755"/><path d="M24 12C17.37 12 12 16.58 12 22.2c0 3.54 2.35 6.65 5.86 8.47-.2.74-.76 2.75-.87 3.17-.14.55.2.54.42.39.18-.12 2.84-1.88 4-2.65.84.13 1.7.22 2.59.22 6.63 0 12-4.58 12-10.2S30.63 12 24 12z" fill="#fff"/></svg>
-</div>
-<p class="msg">スマートフォンで QR コードを読み取ってください</p>
-<div class="qr">
-<img src="/api/qr?size=240x240&data=${encodeURIComponent(liffTarget)}" alt="QR Code">
-</div>
-<p class="hint">LINE アプリのカメラまたは<br>スマートフォンのカメラで読み取れます</p>
-<p class="footer">友だち追加で全機能を無料体験できます</p>
-</div>
-</body>
-</html>`);
+  return c.html(renderLineQrLanding(liffTarget));
 });
 
 // /r/:ref/help — opt-in recovery page when "LINEで開く" didn't launch the app.
@@ -568,127 +532,7 @@ app.get('/r/:ref/help', (c) => {
     const qs = safeParams.toString();
     displayUrl = `${reqUrl.origin}/r/${encodeURIComponent(ref)}${qs ? '?' + qs : ''}`;
   }
-  // Escape URL for safe embedding in HTML attributes and a visible <code>-style block.
-  const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  const urlForHtml = escapeHtml(displayUrl);
-
-  const ua = (c.req.header('user-agent') || '').toLowerCase();
-  const isIOS = /iphone|ipad|ipod/.test(ua);
-  const isAndroid = /android/.test(ua);
-  const browserName = isIOS ? 'Safari' : isAndroid ? 'Chrome' : 'ブラウザ（iPhoneは Safari／Androidは Chrome）';
-
-  // Long-press recovery is iOS-only. On Android the intent:// URL on the
-  // main page already handles the equivalent recovery without help-page UI.
-  const longPressBlock = isIOS ? `<div class="method">
-<div class="method-num">1</div>
-<div class="method-body">
-<div class="method-title">長押しで開く（最も簡単）</div>
-<div class="method-desc">前のページに戻り、緑の「LINEで開く」ボタンを<strong>長押し</strong>。表示されたメニューから「<strong>LINEで開く</strong>」を選択してください。</div>
-</div>
-</div>` : '';
-  const copyMethodNum = isIOS ? '2' : '1';
-
-  return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LINEを開く方法</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:16px}
-.card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);max-width:400px;width:100%;padding:28px 24px;border:1px solid rgba(0,0,0,0.04)}
-.title{font-size:17px;color:#333;font-weight:700;margin-bottom:20px;text-align:center;line-height:1.5}
-.method{display:flex;gap:12px;margin-bottom:20px;align-items:flex-start}
-.method-num{flex-shrink:0;width:28px;height:28px;border-radius:50%;background:#06C755;color:#fff;font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;margin-top:1px}
-.method-body{flex:1}
-.method-title{font-size:14px;font-weight:700;color:#333;margin-bottom:6px}
-.method-desc{font-size:13px;color:#666;line-height:1.7}
-.method-desc strong{color:#06C755;font-weight:700}
-.copy-section{background:#f9f9f9;border-radius:12px;padding:16px;margin-top:8px}
-.url-box{background:#fff;border:1px solid #e5e7e5;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#333;word-break:break-all;line-height:1.5;user-select:all;-webkit-user-select:all}
-.copy-btn{display:block;width:100%;padding:12px;border:none;border-radius:10px;font-size:13px;font-weight:600;text-align:center;color:#fff;background:#06C755;cursor:pointer;margin-bottom:10px;transition:all .15s;font-family:inherit}
-.copy-btn:active{transform:scale(0.98);opacity:.9}
-.copy-btn.copied{background:#999}
-.copy-hint{font-size:11px;color:#aaa;text-align:center;margin-bottom:8px;line-height:1.5}
-.steps{font-size:12px;color:#666;line-height:1.8;padding-left:18px;margin-top:6px}
-.steps li::marker{color:#06C755;font-weight:700}
-</style>
-</head>
-<body>
-<div class="card">
-<p class="title">LINEを開く方法</p>
-${longPressBlock}
-<div class="method">
-<div class="method-num">${copyMethodNum}</div>
-<div class="method-body">
-<div class="method-title">${browserName}で開く</div>
-<div class="method-desc">URLをコピーして${browserName}のアドレスバーに貼り付け</div>
-<div class="copy-section">
-<div class="url-box" id="urlBox">${urlForHtml}</div>
-<button class="copy-btn" id="copyBtn" type="button" data-url="${urlForHtml}">URLをコピー</button>
-<p class="copy-hint">うまくコピーできない場合は上のURLを長押しで選択</p>
-<ol class="steps">
-<li>ホームに戻る</li>
-<li>${browserName}を開く</li>
-<li>アドレスバーに貼り付け</li>
-<li>「LINEで開く」をタップ</li>
-</ol>
-</div>
-</div>
-</div>
-</div>
-<script>
-(function(){
-  var btn = document.getElementById('copyBtn');
-  var url = btn.getAttribute('data-url');
-  function showCopied(){
-    btn.textContent = '✓ コピーしました';
-    btn.classList.add('copied');
-    setTimeout(function(){
-      btn.textContent = 'URLをコピー';
-      btn.classList.remove('copied');
-    }, 2000);
-  }
-  function showFailed(){
-    btn.textContent = '上のURLを長押しでコピー';
-    btn.classList.add('copied');
-    setTimeout(function(){
-      btn.textContent = 'URLをコピー';
-      btn.classList.remove('copied');
-    }, 3000);
-  }
-  function execFallback(text){
-    try {
-      var ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      var ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return ok;
-    } catch (e) {
-      return false;
-    }
-  }
-  btn.addEventListener('click', function(){
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(showCopied, function(){
-        if (execFallback(url)) { showCopied(); } else { showFailed(); }
-      });
-    } else if (execFallback(url)) {
-      showCopied();
-    } else {
-      showFailed();
-    }
-  });
-})();
-</script>
-</body>
-</html>`);
+  return c.html(renderLineHelp(c.req.header('user-agent') || '', displayUrl));
 });
 
 // /o — `/r/:ref` の ref 解決・追跡を一切行わない明示 liffId 版の open page。
@@ -724,80 +568,11 @@ app.get('/o', async (c) => {
 
   const ua = (c.req.header('user-agent') || '').toLowerCase();
   const isMobile = /iphone|ipad|android|mobile/.test(ua);
-  const isIOS = /iphone|ipad|ipod/.test(ua);
-  const isAndroid = /android/.test(ua);
-
   if (isMobile) {
-    const liffPath = liffTarget.replace(/^https:\/\//, '');
-    const intentFallback = encodeURIComponent(liffTarget);
-    const androidIntent = `intent://${liffPath}#Intent;scheme=https;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;package=jp.naver.line.android;S.browser_fallback_url=${intentFallback};end`;
-    const buttonHref = isAndroid ? androidIntent : liffTarget;
-    const longPressHint = isIOS
-      ? '<p class="hint">※開かない場合はボタンを<strong>長押し</strong>して「LINEで開く」を選択</p>'
-      : '';
-    return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LINE で開く</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh}
-.card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);text-align:center;max-width:360px;width:90%;padding:40px 28px 32px;border:1px solid rgba(0,0,0,0.04)}
-.line-icon{width:48px;height:48px;margin:0 auto 20px}
-.line-icon svg{width:48px;height:48px}
-.msg{font-size:15px;color:#444;font-weight:500;margin-bottom:28px;line-height:1.6}
-.btn{display:block;width:100%;padding:16px;border:none;border-radius:12px;font-size:16px;font-weight:700;text-decoration:none;text-align:center;color:#fff;background:#06C755;box-shadow:0 2px 12px rgba(6,199,85,0.2);transition:all .15s}
-.btn:active{transform:scale(0.98);opacity:.9}
-.hint{font-size:11px;color:#888;margin-top:10px;line-height:1.6}
-.hint strong{color:#06C755;font-weight:700}
-</style>
-</head>
-<body>
-<div class="card">
-<div class="line-icon">
-<svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#06C755"/><path d="M24 12C17.37 12 12 16.58 12 22.2c0 3.54 2.35 6.65 5.86 8.47-.2.74-.76 2.75-.87 3.17-.14.55.2.54.42.39.18-.12 2.84-1.88 4-2.65.84.13 1.7.22 2.59.22 6.63 0 12-4.58 12-10.2S30.63 12 24 12z" fill="#fff"/></svg>
-</div>
-<p class="msg">LINE で開く</p>
-<a href="${buttonHref}" class="btn">LINEで開く</a>
-${longPressHint}
-</div>
-</body>
-</html>`);
+    return c.html(renderLineMobileLanding(ua, liffTarget));
   }
 
-  return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LINE で開く</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh}
-.card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);text-align:center;max-width:480px;width:90%;padding:48px;border:1px solid rgba(0,0,0,0.04)}
-.line-icon{width:48px;height:48px;margin:0 auto 20px}
-.line-icon svg{width:48px;height:48px}
-.msg{font-size:15px;color:#444;font-weight:500;margin-bottom:32px;line-height:1.6}
-.qr{background:#f9f9f9;border-radius:16px;padding:24px;display:inline-block;margin-bottom:24px;border:1px solid rgba(0,0,0,0.04)}
-.qr img{display:block;width:240px;height:240px}
-.hint{font-size:13px;color:#999;line-height:1.6}
-</style>
-</head>
-<body>
-<div class="card">
-<div class="line-icon">
-<svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#06C755"/><path d="M24 12C17.37 12 12 16.58 12 22.2c0 3.54 2.35 6.65 5.86 8.47-.2.74-.76 2.75-.87 3.17-.14.55.2.54.42.39.18-.12 2.84-1.88 4-2.65.84.13 1.7.22 2.59.22 6.63 0 12-4.58 12-10.2S30.63 12 24 12z" fill="#fff"/></svg>
-</div>
-<p class="msg">スマートフォンで QR コードを読み取ってください</p>
-<div class="qr">
-<img src="/api/qr?size=240x240&data=${encodeURIComponent(liffTarget)}" alt="QR Code">
-</div>
-<p class="hint">LINE アプリのカメラまたは<br>スマートフォンのカメラで読み取れます</p>
-</div>
-</body>
-</html>`);
+  return c.html(renderLineQrLanding(liffTarget, false));
 });
 
 // Convenience redirect for /book path

@@ -5,6 +5,7 @@ import {
   syncConfirmedBookingToGoogle,
 } from './booking-calendar-sync.js';
 import type { GoogleCalendarCredentials } from './google-oauth.js';
+import { calendarBrokerConfigured, isBrokerRefreshToken } from './google-calendar-broker.js';
 import {
   cancelMeetConsultation,
   registerMeetConsultation,
@@ -81,6 +82,9 @@ function googleCredentialsConfigured(
     return Boolean(credentials.email && credentials.privateKey);
   }
   if (connection.auth_type === 'oauth') {
+    if (connection.refresh_token && isBrokerRefreshToken(connection.refresh_token)) {
+      return calendarBrokerConfigured(credentials);
+    }
     return Boolean(
       connection.refresh_token && credentials.oauthClientId && credentials.oauthClientSecret,
     );
@@ -387,6 +391,14 @@ export async function bookWebinarConsultation(
       meetUrl: synced.meetUrl,
     }, input.now);
 
+    // Google 予定の作成中に管理画面で取り消された場合は、確定通知を送らず後始末する。
+    const current = await db
+      .prepare('SELECT status FROM bookings WHERE id = ?')
+      .bind(bookingId)
+      .first<{ status: string }>();
+    if (current?.status !== 'confirmed') {
+      throw new Error('booking_cancelled_during_provisioning');
+    }
   } catch (error) {
     if (externalEventId) {
       await cancelMeetConsultation(db, externalEventId, input.now).catch(() => false);

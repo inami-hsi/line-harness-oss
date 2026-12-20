@@ -1,3 +1,5 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { timingSafeEqualString } from '@line-crm/shared';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { calendarCredentialsFromEnv, calendarBrokerAvailable, calendarBrokerRequest, isBrokerRefreshToken } from '../services/google-calendar-broker.js';
 // Booking feature HTTP routes.
@@ -57,7 +59,7 @@ import {
   verifyGoogleOAuthState,
 } from '../services/google-oauth.js';
 
-const booking = new Hono<Env>();
+const booking = createAuthorizedRouter<Env>();
 const GOOGLE_OAUTH_CALLBACK_PATH = '/api/booking/google-calendar/oauth/callback';
 const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
@@ -218,6 +220,13 @@ async function verifyCallerLineUserId(c: Context<Env>): Promise<string | null> {
     }
   }
   return null;
+}
+
+// 「有効」の値は、管理画面が 1/0、API 利用者が true/false を送る。どちらも受ける
+// （文字列の "1"/"0"/"true"/"false" も）。省略や解釈できない値は ON（従来どおりの既定）。
+export function toActiveFlag(value: unknown): 0 | 1 {
+  if (value === false || value === 0 || value === '0' || value === 'false') return 0;
+  return 1;
 }
 
 async function resolveAccountIdAdmin(c: Context<Env>): Promise<string | null> {
@@ -649,6 +658,7 @@ booking.post('/api/booking/admin/menus', async (c) => {
     buffer_after_minutes?: number;
     base_price: number;
     sort_order?: number;
+    is_active?: boolean | number | string;
     auto_tag_id?: string | null;
   }>();
   const autoTagId = (b.auto_tag_id ?? '').trim() === '' ? null : (b.auto_tag_id as string);
@@ -664,8 +674,9 @@ booking.post('/api/booking/admin/menus', async (c) => {
     .prepare(
       `INSERT INTO menus
         (id, line_account_id, name, category_label, description,
-         duration_minutes, buffer_after_minutes, base_price, sort_order, auto_tag_id)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+         duration_minutes, buffer_after_minutes, base_price, sort_order, auto_tag_id,
+         is_active)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     )
     .bind(
       id,
@@ -678,6 +689,7 @@ booking.post('/api/booking/admin/menus', async (c) => {
       b.base_price,
       b.sort_order ?? 0,
       autoTagId,
+      toActiveFlag(b.is_active),
     )
     .run();
   return c.json({ id }, 201);
@@ -695,7 +707,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
     buffer_after_minutes?: number;
     base_price: number;
     sort_order?: number;
-    is_active?: boolean;
+    is_active?: boolean | number | string;
     auto_tag_id?: string | null;
   }>();
   // PUT は古いクライアントが auto_tag_id フィールドを送らない場合がある。`undefined` を
@@ -730,7 +742,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
         b.buffer_after_minutes ?? 0,
         b.base_price,
         b.sort_order ?? 0,
-        b.is_active === false ? 0 : 1,
+        toActiveFlag(b.is_active),
         autoTagId,
         id,
         accountId,
@@ -754,7 +766,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
         b.buffer_after_minutes ?? 0,
         b.base_price,
         b.sort_order ?? 0,
-        b.is_active === false ? 0 : 1,
+        toActiveFlag(b.is_active),
         id,
         accountId,
       )
@@ -1009,14 +1021,15 @@ booking.post('/api/booking/admin/staff', async (c) => {
     bio?: string | null;
     sort_order?: number;
     is_designation_optional?: boolean;
+    is_active?: boolean | number | string;
   }>();
   const id = crypto.randomUUID();
   await c.env.DB
     .prepare(
       `INSERT INTO staff
         (id, line_account_id, name, display_name, role, profile_image_url, bio,
-         sort_order, is_designation_optional)
-       VALUES (?,?,?,?,?,?,?,?,?)`,
+         sort_order, is_designation_optional, is_active)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
     )
     .bind(
       id,
@@ -1028,6 +1041,7 @@ booking.post('/api/booking/admin/staff', async (c) => {
       b.bio ?? null,
       b.sort_order ?? 0,
       b.is_designation_optional ? 1 : 0,
+      toActiveFlag(b.is_active),
     )
     .run();
   return c.json({ id }, 201);
@@ -1045,7 +1059,7 @@ booking.put('/api/booking/admin/staff/:id', async (c) => {
     bio?: string | null;
     sort_order?: number;
     is_designation_optional?: boolean;
-    is_active?: boolean;
+    is_active?: boolean | number | string;
   }>();
   await c.env.DB
     .prepare(
@@ -1063,7 +1077,7 @@ booking.put('/api/booking/admin/staff/:id', async (c) => {
       b.bio ?? null,
       b.sort_order ?? 0,
       b.is_designation_optional ? 1 : 0,
-      b.is_active === false ? 0 : 1,
+      toActiveFlag(b.is_active),
       id,
       accountId,
     )
@@ -1272,7 +1286,7 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
     if (!state) throw new Error('google_oauth_state_missing');
     const payload = await verifyGoogleOAuthState(state, c.env.API_KEY);
     if (payload.broker) {
-      if (!payload.browserNonce || getCookie(c, GOOGLE_BROKER_COOKIE) !== payload.browserNonce) {
+      if (!payload.browserNonce || !await timingSafeEqualString(getCookie(c, GOOGLE_BROKER_COOKIE), payload.browserNonce)) {
         throw new Error('google_oauth_browser_mismatch');
       }
       deleteCookie(c, GOOGLE_BROKER_COOKIE, { path: '/', secure: true });
@@ -1300,7 +1314,7 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
       redirectUri: googleOAuthRedirectUri(c.req.url),
     });
 
-    if (payload.broker && (!('state' in token) || token.state !== state || !isBrokerRefreshToken(token.refreshToken))) {
+    if (payload.broker && (!('state' in token) || typeof token.state !== 'string' || !await timingSafeEqualString(token.state, state) || !isBrokerRefreshToken(token.refreshToken))) {
       throw new Error('google_oauth_handoff_mismatch');
     }
 
@@ -1754,7 +1768,9 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const id = c.req.param('id');
   const b = await c.req.json<{ action: BookingAction }>();
   const row = await c.env.DB
-    .prepare(`SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`)
+    .prepare(
+      `SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`,
+    )
     .bind(id, accountId)
     .first<{ id: string; status: BookingStatus; starts_at: string }>();
   if (!row) return c.json({ error: 'not_found' }, 404);
@@ -1764,14 +1780,36 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const next = nextStatus(row.status, b.action);
   // 条件付き UPDATE: 同時 PATCH の race を防ぐ。changes=0 のときは別オペレータが先に
   // 状態を変えたので 409 を返し、副作用（reminders 作成・通知）は走らせない。
-  const updateResult = await c.env.DB
-    .prepare(
-      `UPDATE bookings SET status = ?, decided_at = ?,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-        WHERE id = ? AND status = ?`,
-    )
-    .bind(next, new Date().toISOString(), id, row.status)
-    .run();
+  const db = c.env.DB;
+  const decidedAt = new Date().toISOString();
+  const updateBooking = db.prepare(
+    `UPDATE bookings SET status = ?, decided_at = ?,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+       WHERE id = ? AND status = ?`,
+  ).bind(next, decidedAt, id, row.status);
+  const isCancellation = next === 'cancelled' || next === 'expired';
+  // Read the current event link inside the transaction. Guard each reminder
+  // update with the same transition condition, then change the booking last.
+  const currentBooking = 'SELECT external_event_id FROM bookings WHERE id = ? AND status = ?';
+  const updateResult = isCancellation
+    ? (await db.batch([
+      db.prepare(
+        `UPDATE booking_reminders SET status='cancelled'
+          WHERE booking_id = ? AND status IN ('pending','failed') AND EXISTS (${currentBooking})`,
+      ).bind(id, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultation_reminders SET status='cancelled', updated_at=?
+          WHERE consultation_id = (
+            SELECT id FROM meet_consultations WHERE external_event_id = (${currentBooking})
+          ) AND status IN ('pending','failed')`,
+      ).bind(decidedAt, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultations SET status='cancelled', updated_at=?
+          WHERE external_event_id = (${currentBooking})`,
+      ).bind(decidedAt, id, row.status),
+      updateBooking,
+    ]))[3]
+    : await updateBooking.run();
   if ((updateResult.meta?.changes ?? 0) === 0) {
     return c.json({ error: 'concurrent_update' }, 409);
   }
@@ -1798,13 +1836,7 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
         console.error('booking notify (rejected) failed:', err),
       ),
     );
-  } else if (next === 'cancelled' || next === 'expired') {
-    await c.env.DB
-      .prepare(
-        `UPDATE booking_reminders SET status='cancelled' WHERE booking_id = ? AND status IN ('pending','failed')`,
-      )
-      .bind(id)
-      .run();
+  } else if (isCancellation) {
     if (next === 'cancelled') {
       c.executionCtx.waitUntil(
         notifyForBooking(c.env.DB, id, 'cancelled').catch((err) =>

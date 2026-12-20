@@ -15,8 +15,12 @@ import { PollingStatus } from '@/components/shared/polling-status'
 import { UNANSWERED_REFRESH_EVENT } from '@/lib/events'
 import { getApiBase } from '@/lib/api-base'
 import { withBasePath } from '@/lib/base-path'
+import { useRunningVersion } from '@/hooks/use-running-version'
 
-const appVersion = process.env.APP_VERSION || '0.0.0'
+// ビルド時に焼いた既定値。`next.config.ts` が配布バンドル版（`BUNDLE_VERSION`）に
+// 揃えて埋める（`@/lib/app-version` 参照）。実際の表示は下の `useRunningVersion` が
+// 稼働中 Worker の `GET /admin/version` で上書きする。
+const buildAppVersion = process.env.APP_VERSION || '0.0.0'
 const appCommitSha = process.env.APP_COMMIT_SHA || 'local'
 const appBuildTime = process.env.APP_BUILD_TIME || ''
 const appBuildDate = appBuildTime ? appBuildTime.replace('T', ' ').replace(/\.\d{3}Z$/, 'Z') : ''
@@ -118,7 +122,18 @@ function AccountSwitcher() {
   const { accounts, selectedAccount, setSelectedAccountId, loading } = useAccount()
   const [open, setOpen] = useState(false)
 
-  if (loading || accounts.length === 0) return null
+  // 読み込み中は消さずに固定高さのスケルトンを置く（ガクッと動くのを防ぐ）
+  if (loading) {
+    return (
+      <div className="border-b border-kumo-line px-3 py-3" aria-hidden="true">
+        <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-kumo-subtle">
+          操作中のLINEアカウント
+        </p>
+        <div className="h-12 rounded bg-kumo-line/50 animate-pulse" />
+      </div>
+    )
+  }
+  if (accounts.length === 0) return null
 
   const displayName = selectedAccount?.displayName || selectedAccount?.name || ''
 
@@ -141,7 +156,9 @@ function AccountSwitcher() {
           </div>
           <CaretDownIcon className={`ml-auto shrink-0 text-kumo-subtle transition-transform ${open ? 'rotate-180' : ''}`} size={16} />
         </DropdownMenu.Trigger>
-        <DropdownMenu.Content align="start" className="min-w-56">
+        {/* Kumo forwards style to the Positioner, but className to the inner Popup.
+            The portalled Positioner must sit above the mobile sidebar (z-50). */}
+        <DropdownMenu.Content align="start" className="min-w-56" style={{ zIndex: 60 }}>
           <DropdownMenu.Group>
             <DropdownMenu.Label>切り替えるLINEアカウント</DropdownMenu.Label>
             {accounts.map((account) => {
@@ -182,6 +199,8 @@ function NavIcon({ d }: { d: string }) {
 
 export default function Sidebar() {
   const pathname = usePathname()
+  // 稼働中 Worker の版（取れるまで・取れなければ焼き込み値）。
+  const appVersion = useRunningVersion(buildAppVersion)
   const [isOpen, setIsOpen] = useState(false)
   const [staffName, setStaffName] = useState<string | null>(null)
   const [staffRole, setStaffRole] = useState<string | null>(null)
@@ -195,10 +214,13 @@ export default function Sidebar() {
   // (裏の countUnanswered は messages_log 全走査を含む重い集計なので間隔は詰めない。)
   // チャット画面での status 変更・手動返信直後は UNANSWERED_REFRESH_EVENT で
   // 即時再取得する (ポーリング待ちだと操作してもバッジが減らないと感じるため)。
+  // ただし countUnanswered は重い集計なので、送信連打等でイベントが
+  // 連発しても 5 秒に 1 回にまとめる (デバウンス)。
   const [unansweredCount, setUnansweredCount] = useState<number>(0)
   const polling = useActivityPolling({
     intervalMs: 5 * 60_000,
     refreshEvent: UNANSWERED_REFRESH_EVENT,
+    eventDebounceMs: 5000,
     load: async (signal) => {
       const { api } = await import('@/lib/api')
       return api.inbox.unanswered.count({ signal })
